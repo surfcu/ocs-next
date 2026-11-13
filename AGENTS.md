@@ -19,6 +19,7 @@ Integrate **Open CAD Studio** (`HakanSeven12/OpenCADStudio`, Rust + `iced` + `wg
 - `docs/HOST_BRIDGE_SPEC.md` — `window.postMessage` binary protocol (`ArrayBuffer` transferables) + Rust `iced::Subscription` blueprint.
 - `docs/PHASE_0_REPORT.md` — Pinned `v2026.45` build findings, WASM bundle sizes, and verified Phase 0 round-trip/audit results.
 - `docs/PHASE_1_REPORT.md` — Nextcloud 31 live verification report, scoped CSP headers, MIME setup, and Phase 1 exit gate results.
+- `docs/PRE_PHASE_2_OPUS_REVIEW.md` — Pre-Phase-2 Claude Opus 5.5 gate audit verdict, resolved blocker, and Phase 2–4 hardening checklist.
 - `spike/` — Standalone Phase 0 browser harness (`spike/host.html`) and upstream WASM build script (`spike/build-ocs-wasm.sh`).
 - `patches/` — Rebaseable git patches applied onto pinned `HakanSeven12/OpenCADStudio` releases until merged upstream.
 - `appinfo/`, `lib/`, `templates/`, `src/` — Nextcloud app shell (`opencadstudio`).
