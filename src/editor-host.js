@@ -292,7 +292,6 @@ document.addEventListener('DOMContentLoaded', () => {
     try {
       if (saveAsCopy || !currentEtag) {
         const copyPath = await putCopySafely(relativePath, buffer)
-        isDirty = false
         if (statusEl) {
           statusEl.textContent = !saveAsCopy && !currentEtag
             ? `Saved as copy (missing ETag): ${copyPath}`
@@ -314,13 +313,11 @@ document.addEventListener('DOMContentLoaded', () => {
         } else {
           currentEtag = await fetchPropfindEtag(url)
         }
-        isDirty = false
         if (statusEl) statusEl.textContent = 'Saved'
         postToFrame('ocs:saved', { ok: true, saveId, name: relativePath })
       } catch (err) {
         if (err?.response?.status === 412) {
           const copyPath = await putCopySafely(relativePath, buffer)
-          isDirty = false
           if (statusEl) statusEl.textContent = `Conflict detected — saved safely as copy: ${copyPath}`
           postToFrame('ocs:saved', { ok: true, saveId, name: copyPath })
           return
