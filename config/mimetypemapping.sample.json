@@ -1,0 +1,4 @@
+{
+  "dwg": ["application/acad", "image/vnd.dwg", "application/dwg"],
+  "dxf": ["application/dxf", "image/vnd.dxf"]
+}

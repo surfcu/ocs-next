@@ -1,0 +1,675 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Phase 0 Spike — Open CAD Studio Host Bridge Harness</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #111827;
+      --panel: #1f2937;
+      --border: #374151;
+      --text: #f3f4f6;
+      --muted: #9ca3af;
+      --accent: #3b82f6;
+      --ok: #10b981;
+      --warn: #f59e0b;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      height: 100%;
+      font-family: system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 14px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      font-size: 13px;
+    }
+    .badge {
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      background: #374151;
+    }
+    .badge.ready { background: rgba(16, 185, 129, 0.2); color: var(--ok); }
+    .badge.dirty { background: rgba(245, 158, 11, 0.2); color: var(--warn); }
+    button, label.btn {
+      background: #2563eb;
+      color: #fff;
+      border: 0;
+      border-radius: 6px;
+      padding: 6px 12px;
+      font-size: 13px;
+      cursor: pointer;
+      font-weight: 500;
+    }
+    button.secondary { background: #374151; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    input[type="file"] { display: none; }
+    main {
+      flex: 1;
+      display: flex;
+      min-height: 0;
+    }
+    iframe {
+      flex: 1;
+      border: 0;
+      width: 100%;
+      height: 100%;
+      background: #000;
+    }
+    aside {
+      width: 340px;
+      background: var(--panel);
+      border-left: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      font-size: 12px;
+    }
+    aside.hidden { display: none; }
+    .aside-header {
+      padding: 8px 12px;
+      border-bottom: 1px solid var(--border);
+      font-weight: 600;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    #log {
+      flex: 1;
+      overflow-y: auto;
+      padding: 8px 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      line-height: 1.45;
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+    .log-entry { margin-bottom: 6px; border-bottom: 1px dashed #374151; padding-bottom: 4px; }
+    .muted { color: var(--muted); }
+  </style>
+</head>
+<body>
+  <header>
+    <strong>OCS Host Harness</strong>
+    <span id="status-badge" class="badge">Waiting for ocs:ready…</span>
+    <span id="dirty-badge" class="badge" hidden>Unsaved changes</span>
+
+    <label class="btn">
+      1. Push Local DWG/DXF
+      <input id="file-picker" type="file" accept=".dwg,.dxf">
+    </label>
+
+    <label style="display:flex;align-items:center;gap:4px;cursor:pointer;">
+      <input id="readonly-toggle" type="checkbox">
+      Read-only
+    </label>
+
+    <button id="request-save-btn" disabled>2. Request Save (ocs:request-save)</button>
+    <button id="download-saved-btn" class="secondary" disabled>3. Download Round-Tripped Bytes</button>
+    <button id="auto-verify-btn" disabled>4. Run Auto-Verify</button>
+    <button id="copy-report-btn" class="secondary" hidden>Copy Report</button>
+    <button id="toggle-log-btn" class="secondary" style="margin-left:auto;">Toggle Log</button>
+  </header>
+
+  <main>
+    <iframe id="ocs-frame" src="./dist/index.html?embed=1&automation=1" allow="fullscreen"></iframe>
+    <aside id="log-panel">
+      <div class="aside-header">
+        <span>postMessage Inspector</span>
+        <button id="clear-log-btn" class="secondary" style="padding:2px 8px;font-size:11px;">Clear</button>
+      </div>
+      <div id="log"></div>
+    </aside>
+  </main>
+
+  <script>
+    const frame = document.getElementById('ocs-frame');
+    const statusBadge = document.getElementById('status-badge');
+    const dirtyBadge = document.getElementById('dirty-badge');
+    const filePicker = document.getElementById('file-picker');
+    const readOnlyToggle = document.getElementById('readonly-toggle');
+    const requestSaveBtn = document.getElementById('request-save-btn');
+    const downloadSavedBtn = document.getElementById('download-saved-btn');
+    const autoVerifyBtn = document.getElementById('auto-verify-btn');
+    const copyReportBtn = document.getElementById('copy-report-btn');
+    const toggleLogBtn = document.getElementById('toggle-log-btn');
+    const clearLogBtn = document.getElementById('clear-log-btn');
+    const logPanel = document.getElementById('log-panel');
+    const logEl = document.getElementById('log');
+
+    const bootStartMs = performance.now();
+    let coldLoadMs = null;
+    let readyInfo = null;
+    let lastAutoReportJson = '';
+    let isDirty = false;
+    let suppressAutoSaveAck = false;
+    let lastSavedBlob = null;
+    let lastSavedName = 'roundtrip.dxf';
+    const waiters = [];
+
+    function appendLog(direction, type, details = '') {
+      const div = document.createElement('div');
+      div.className = 'log-entry';
+      const ts = new Date().toISOString().slice(11, 23);
+      div.textContent = `[${ts}] ${direction} ${type}${details ? '\n' + details : ''}`;
+      logEl.prepend(div);
+    }
+
+    async function sha256Hex(buffer) {
+      const digest = await crypto.subtle.digest('SHA-256', buffer);
+      return Array.from(new Uint8Array(digest))
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
+    }
+
+    function sendToFrame(type, payload = {}, transfer = []) {
+      if (!frame.contentWindow) return;
+      const logPayload = {
+        ...payload,
+        buffer: payload.buffer ? `<ArrayBuffer ${payload.buffer.byteLength} B>` : undefined,
+      };
+      const msg = { source: 'opencadstudio-host', type, ...payload };
+      frame.contentWindow.postMessage(msg, window.location.origin, transfer);
+      appendLog('HOST -> IFRAME', type, JSON.stringify(logPayload));
+    }
+
+    function waitForBridgeEvent(predicate, timeoutMs = 30000, label = 'bridge event') {
+      return new Promise((resolve, reject) => {
+        const entry = {
+          predicate,
+          resolve: (ev) => {
+            clearTimeout(timer);
+            resolve(ev);
+          },
+        };
+        const timer = setTimeout(() => {
+          const idx = waiters.indexOf(entry);
+          if (idx !== -1) waiters.splice(idx, 1);
+          reject(new Error(`Timed out waiting for ${label}`));
+        }, timeoutMs);
+        waiters.push(entry);
+      });
+    }
+
+    function notifyWaiters(ev) {
+      for (let i = waiters.length - 1; i >= 0; i--) {
+        if (waiters[i].predicate(ev)) {
+          const w = waiters.splice(i, 1)[0];
+          w.resolve(ev);
+        }
+      }
+    }
+
+    window.addEventListener('message', async (event) => {
+      if (event.origin !== window.location.origin || event.source !== frame.contentWindow) {
+        return;
+      }
+      const data = event.data;
+      if (!data || data.source !== 'opencadstudio-embed') {
+        return;
+      }
+
+      const clonedBytes = data.buffer ? new Uint8Array(data.buffer.slice(0)) : null;
+
+      switch (data.type) {
+        case 'ocs:ready':
+          if (coldLoadMs === null) {
+            coldLoadMs = Math.round(performance.now() - bootStartMs);
+          }
+          readyInfo = { version: data.version || null, capabilities: data.capabilities || [] };
+          statusBadge.textContent = `Ready (${data.version || 'wasm'})`;
+          statusBadge.classList.add('ready');
+          requestSaveBtn.disabled = false;
+          autoVerifyBtn.disabled = false;
+          appendLog('IFRAME -> HOST', data.type, JSON.stringify(data));
+          break;
+
+        case 'ocs:loaded':
+          appendLog('IFRAME -> HOST', data.type, `Loaded ${data.name}`);
+          break;
+
+        case 'ocs:dirty':
+          isDirty = Boolean(data.dirty);
+          dirtyBadge.hidden = !isDirty;
+          appendLog('IFRAME -> HOST', data.type, `dirty=${isDirty}`);
+          break;
+
+        case 'ocs:save': {
+          const buf = data.buffer;
+          const byteLen = buf ? buf.byteLength : 0;
+          const hash = buf ? await sha256Hex(buf) : 'n/a';
+          lastSavedName = data.name || 'roundtrip.dxf';
+          lastSavedBlob = new Blob([buf], { type: 'application/octet-stream' });
+          downloadSavedBtn.disabled = false;
+          downloadSavedBtn.textContent = `3. Download ${lastSavedName} (${(byteLen / 1024).toFixed(1)} KB)`;
+
+          appendLog(
+            'IFRAME -> HOST',
+            'ocs:save',
+            `name=${lastSavedName} format=${data.format} saveId=${data.saveId} size=${byteLen}B\nsha256=${hash.slice(0, 24)}…`
+          );
+
+          if (!suppressAutoSaveAck) {
+            sendToFrame('ocs:saved', { ok: true, saveId: data.saveId, name: lastSavedName });
+            isDirty = false;
+            dirtyBadge.hidden = true;
+          }
+          break;
+        }
+
+        case 'ocs:error':
+          appendLog('IFRAME -> HOST', 'ocs:error', `${data.code || 'ERR'}: ${data.message}`);
+          break;
+
+        default:
+          appendLog('IFRAME -> HOST', data.type || 'unknown', JSON.stringify(data));
+      }
+
+      notifyWaiters({ ...data, bytes: clonedBytes });
+    });
+
+    filePicker.addEventListener('change', async () => {
+      const file = filePicker.files[0];
+      if (!file) return;
+      const rawBuf = await file.arrayBuffer();
+      const inputHash = await sha256Hex(rawBuf);
+      appendLog('LOCAL INPUT', file.name, `size=${rawBuf.byteLength}B\nsha256=${inputHash.slice(0, 24)}…`);
+
+      requestSaveBtn.disabled = false;
+      sendToFrame(
+        'ocs:open',
+        {
+          name: file.name,
+          buffer: rawBuf,
+          readOnly: readOnlyToggle.checked,
+        },
+        [rawBuf]
+      );
+      filePicker.value = '';
+    });
+
+    requestSaveBtn.addEventListener('click', () => {
+      sendToFrame('ocs:request-save');
+    });
+
+    downloadSavedBtn.addEventListener('click', () => {
+      if (!lastSavedBlob) return;
+      const url = URL.createObjectURL(lastSavedBlob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `roundtrip-${lastSavedName}`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    });
+
+    toggleLogBtn.addEventListener('click', () => logPanel.classList.toggle('hidden'));
+    clearLogBtn.addEventListener('click', () => { logEl.textContent = ''; });
+
+    copyReportBtn.addEventListener('click', async () => {
+      if (!lastAutoReportJson) return;
+      try {
+        await navigator.clipboard.writeText(lastAutoReportJson);
+        copyReportBtn.textContent = 'Copied!';
+        setTimeout(() => { copyReportBtn.textContent = 'Copy Report'; }, 1500);
+      } catch {
+        prompt('Copy Phase 0 Verification Report:', lastAutoReportJson);
+      }
+    });
+
+    function hasPngMagic(bytes) {
+      const sig = [137, 80, 78, 71, 13, 10, 26, 10];
+      outer: for (let i = 0; i <= bytes.length - sig.length; i++) {
+        for (let j = 0; j < sig.length; j++) {
+          if (bytes[i + j] !== sig[j]) continue outer;
+        }
+        return i;
+      }
+      return -1;
+    }
+
+    function compactAudit(a) {
+      return {
+        ok: a?.ok ?? false,
+        status: a?.status ?? 'unknown',
+        errors: a?.summary?.errors ?? null,
+        warnings: a?.summary?.warnings ?? null,
+        droppedOnSave: a?.target?.dropped_on_save ?? null,
+        lossless: a?.target?.lossless ?? null,
+        issueCodes: Array.isArray(a?.issues) ? a.issues.map((x) => x.code) : [],
+      };
+    }
+
+    async function runAutoVerify() {
+      autoVerifyBtn.disabled = true;
+      autoVerifyBtn.textContent = 'Running Auto-Verify…';
+      copyReportBtn.hidden = true;
+      appendLog('AUTO-VERIFY', 'START', 'Running Phase 0 suite');
+
+      const cw = frame.contentWindow;
+      let seq = 0;
+      const act = async (req) => {
+        const st = await cw.ocsControl.request({ op: 'state' });
+        const reply = await cw.ocsControl.request({
+          ...req,
+          request_id: `auto-${++seq}`,
+          document_id: st.document_id,
+          revision: st.revision,
+        });
+        if (!reply.ok) {
+          throw new Error(`ocsControl ${req.op} failed: ${JSON.stringify(reply)}`);
+        }
+        return reply;
+      };
+      const openBufAndWait = async (name, arrayBuffer, readOnly) => {
+        const t0 = performance.now();
+        const p = waitForBridgeEvent(
+          (e) => e.type === 'ocs:loaded' && e.name === name,
+          30000,
+          `ocs:loaded (${name})`
+        );
+        const payload = { name, buffer: arrayBuffer };
+        if (typeof readOnly === 'boolean') {
+          payload.readOnly = readOnly;
+        }
+        sendToFrame('ocs:open', payload, [arrayBuffer]);
+        await p;
+        await new Promise((resolve) => {
+          const raf = cw.requestAnimationFrame || requestAnimationFrame;
+          raf(() => raf(resolve));
+        });
+        const canvas = cw.document.querySelector('canvas');
+        return {
+          firstFrameAfterLoadMs: Math.round(performance.now() - t0),
+          canvasWidth: canvas?.width ?? 0,
+          canvasHeight: canvas?.height ?? 0,
+        };
+      };
+
+      const toBase64 = (uint8) => {
+        let bin = '';
+        for (let i = 0; i < uint8.length; i++) bin += String.fromCharCode(uint8[i]);
+        return btoa(bin);
+      };
+
+      const report = {
+        ready: readyInfo,
+        readyMs: coldLoadMs,
+        userAgent: navigator.userAgent,
+        mime: {},
+        tests: {},
+        memory: {},
+      };
+      window.__ocsRoundTripArtifacts = {};
+
+      try {
+        await cw.ocsControl.ready;
+
+        const workerHead = await fetch('./dist/worker_pkg/ocs_web_worker_bg.wasm', { method: 'HEAD' });
+        const wasmEntry = cw.performance?.getEntriesByType('resource')
+          ?.find((r) => r.name.includes('OpenCADStudio-') && r.name.endsWith('_bg.wasm'))?.name;
+        let mainStatus = null;
+        let mainContentType = null;
+        if (wasmEntry) {
+          const mainHead = await fetch(wasmEntry, { method: 'HEAD' });
+          mainStatus = mainHead.status;
+          mainContentType = mainHead.headers.get('content-type');
+        }
+        report.mime = {
+          workerWasmStatus: workerHead.status,
+          workerWasmContentType: workerHead.headers.get('content-type'),
+          mainWasmStatus: mainStatus,
+          mainWasmContentType: mainContentType,
+        };
+
+        // Test 1: viewport_associations.dxf -> edit -> QSAVE -> reopen -> audit
+        const t1Res = await fetch('./dist/fixtures/viewport_associations.dxf');
+        if (!t1Res.ok) throw new Error(`Missing fixture viewport_associations.dxf (${t1Res.status})`);
+        const t1Buf = await t1Res.arrayBuffer();
+        const t1InputBytes = t1Buf.byteLength;
+        const t1InputHash = await sha256Hex(t1Buf);
+        const t1OpenMetrics = await openBufAndWait('viewport_associations.dxf', t1Buf, false);
+        const t1BaseEntities = (await cw.ocsControl.request({ op: 'entities' })).total;
+        const t1BaseAudit = compactAudit(await cw.ocsControl.request({ op: 'audit', target_format: 'dxf' }));
+
+        const t1DirtyTrueP = waitForBridgeEvent((e) => e.type === 'ocs:dirty' && e.dirty === true, 15000, 't1 dirty=true');
+        await act({ op: 'run', cmd: 'LINE 0,0 100,100' });
+        await t1DirtyTrueP;
+        const dirtyVisibleAfterEdit = !dirtyBadge.hidden;
+
+        const t1SaveP = waitForBridgeEvent((e) => e.type === 'ocs:save', 30000, 't1 ocs:save');
+        const t1DirtyFalseP = waitForBridgeEvent((e) => e.type === 'ocs:dirty' && e.dirty === false, 30000, 't1 dirty=false');
+        await act({ op: 'run', cmd: 'QSAVE' });
+        const t1SaveEv = await t1SaveP;
+        await t1DirtyFalseP;
+        const dirtyHiddenAfterSave = dirtyBadge.hidden;
+        const t1SavedHash = await sha256Hex(t1SaveEv.bytes.buffer);
+        window.__ocsRoundTripArtifacts['roundtrip-t1.dxf'] = toBase64(t1SaveEv.bytes);
+
+        const rt1Buf = t1SaveEv.bytes.buffer.slice(0);
+        await openBufAndWait('roundtrip-t1.dxf', rt1Buf, false);
+        const t1AfterEntities = (await cw.ocsControl.request({ op: 'entities' })).total;
+        const t1AfterAudit = compactAudit(await cw.ocsControl.request({ op: 'audit', target_format: 'dxf' }));
+        report.tests.test1_dxf_edit_qsave = {
+          firstFrameAfterLoadMs: t1OpenMetrics.firstFrameAfterLoadMs,
+          canvasSize: [t1OpenMetrics.canvasWidth, t1OpenMetrics.canvasHeight],
+          inputBytes: t1InputBytes,
+          inputSha256Prefix: t1InputHash.slice(0, 16),
+          savedBytes: t1SaveEv.bytes.byteLength,
+          savedSaveId: t1SaveEv.saveId ?? null,
+          savedSha256Prefix: t1SavedHash.slice(0, 16),
+          baselineEntities: t1BaseEntities,
+          afterReopenEntities: t1AfterEntities,
+          entityDelta: t1AfterEntities - t1BaseEntities,
+          dirtyVisibleAfterEdit,
+          dirtyHiddenAfterSave,
+          baselineAudit: t1BaseAudit,
+          afterReopenAudit: t1AfterAudit,
+        };
+
+        // Test 2: page-setups-metric.dwg -> ocs:request-save -> header & PNG check -> reopen -> audit
+        const t2Res = await fetch('./dist/fixtures/page-setups-metric.dwg');
+        if (!t2Res.ok) throw new Error(`Missing fixture page-setups-metric.dwg (${t2Res.status})`);
+        const t2Buf = await t2Res.arrayBuffer();
+        const t2InputBytes = t2Buf.byteLength;
+        const t2OpenMetrics = await openBufAndWait('page-setups-metric.dwg', t2Buf, false);
+        const t2BaseEntities = (await cw.ocsControl.request({ op: 'entities' })).total;
+        const t2BaseAudit = compactAudit(await cw.ocsControl.request({ op: 'audit', target_format: 'dwg' }));
+
+        const t2SaveP = waitForBridgeEvent((e) => e.type === 'ocs:save', 30000, 't2 ocs:save');
+        sendToFrame('ocs:request-save');
+        const t2SaveEv = await t2SaveP;
+        const dwgMagic = new TextDecoder().decode(t2SaveEv.bytes.slice(0, 6));
+        const pngPreviewOffset = hasPngMagic(t2SaveEv.bytes);
+        window.__ocsRoundTripArtifacts['roundtrip-t2.dwg'] = toBase64(t2SaveEv.bytes);
+
+        const rt2Buf = t2SaveEv.bytes.buffer.slice(0);
+        await openBufAndWait('roundtrip-t2.dwg', rt2Buf, false);
+        const t2AfterEntities = (await cw.ocsControl.request({ op: 'entities' })).total;
+        const t2AfterAudit = compactAudit(await cw.ocsControl.request({ op: 'audit', target_format: 'dwg' }));
+        report.tests.test2_dwg_roundtrip = {
+          firstFrameAfterLoadMs: t2OpenMetrics.firstFrameAfterLoadMs,
+          inputBytes: t2InputBytes,
+          savedBytes: t2SaveEv.bytes.byteLength,
+          savedSaveId: t2SaveEv.saveId ?? null,
+          dwgHeader: dwgMagic,
+          embeddedPngOffset: pngPreviewOffset,
+          baselineEntities: t2BaseEntities,
+          afterReopenEntities: t2AfterEntities,
+          baselineAudit: t2BaseAudit,
+          afterReopenAudit: t2AfterAudit,
+        };
+
+        // Test 3: page-setups-metric.dxf + readOnly guard + failed-save dirty retention
+        const t3Res = await fetch('./dist/fixtures/page-setups-metric.dxf');
+        if (!t3Res.ok) throw new Error(`Missing fixture page-setups-metric.dxf (${t3Res.status})`);
+        const t3Bytes = await t3Res.arrayBuffer();
+
+        await openBufAndWait('page-setups-metric.dxf', t3Bytes.slice(0), true);
+        let sawReadOnlySave = false;
+        const onTempSave = (ev) => {
+          if (ev.origin === window.location.origin && ev.data?.type === 'ocs:save') sawReadOnlySave = true;
+        };
+        window.addEventListener('message', onTempSave);
+        const t3ReadOnlyErrP = waitForBridgeEvent((e) => e.type === 'ocs:error' && e.code === 'read_only', 15000, 'read_only error');
+        sendToFrame('ocs:request-save');
+        const t3RoErr = await t3ReadOnlyErrP;
+        await new Promise((r) => setTimeout(r, 250));
+        window.removeEventListener('message', onTempSave);
+
+        const t3OpenMetrics = await openBufAndWait('page-setups-metric.dxf', t3Bytes.slice(0), false);
+        const t3BaseEntities = (await cw.ocsControl.request({ op: 'entities' })).total;
+        const t3BaseAudit = compactAudit(await cw.ocsControl.request({ op: 'audit', target_format: 'dxf' }));
+        const t3SaveP = waitForBridgeEvent((e) => e.type === 'ocs:save', 30000, 't3 ocs:save');
+        sendToFrame('ocs:request-save');
+        const t3SaveEv = await t3SaveP;
+        window.__ocsRoundTripArtifacts['roundtrip-t3.dxf'] = toBase64(t3SaveEv.bytes);
+
+        await openBufAndWait('roundtrip-t3.dxf', t3SaveEv.bytes.buffer.slice(0), false);
+        const t3AfterEntities = (await cw.ocsControl.request({ op: 'entities' })).total;
+        const t3AfterAudit = compactAudit(await cw.ocsControl.request({ op: 'audit', target_format: 'dxf' }));
+
+        const t3DirtyTrueP = waitForBridgeEvent((e) => e.type === 'ocs:dirty' && e.dirty === true, 15000, 't3 dirty=true');
+        await act({ op: 'run', cmd: 'LINE 0,0 50,50' });
+        await t3DirtyTrueP;
+        const t3FailErrP = waitForBridgeEvent((e) => e.type === 'ocs:error' && e.code === 'host_save_failed', 15000, 'host_save_failed error');
+        sendToFrame('ocs:saved', { ok: false, error: 'Simulated 412 Precondition Failed' });
+        await t3FailErrP;
+        const stAfterFail = await cw.ocsControl.request({ op: 'state' });
+        const failedSaveRetainedDirty = Boolean(
+          stAfterFail.documents?.find((d) => d.id === stAfterFail.document_id)?.dirty
+        );
+
+        await act({ op: 'action', name: 'zoom_extents' });
+
+        report.tests.test3_larger_dxf_guards = {
+          firstFrameAfterLoadMs: t3OpenMetrics.firstFrameAfterLoadMs,
+          readOnlyErrorCode: t3RoErr.code,
+          readOnlyBlockedSave: !sawReadOnlySave,
+          inputBytes: t3Bytes.byteLength,
+          savedBytes: t3SaveEv.bytes.byteLength,
+          savedSaveId: t3SaveEv.saveId ?? null,
+          baselineEntities: t3BaseEntities,
+          afterReopenEntities: t3AfterEntities,
+          baselineAudit: t3BaseAudit,
+          afterReopenAudit: t3AfterAudit,
+          failedSaveRetainedDirty,
+        };
+
+        // Test 4a: C2 stale saveId race guard (concurrent edit during in-flight save)
+        const t4Buf = await (await fetch('./dist/fixtures/viewport_associations.dxf')).arrayBuffer();
+        await openBufAndWait('race-guard.dxf', t4Buf, false);
+        const t4Dirty1 = waitForBridgeEvent((e) => e.type === 'ocs:dirty' && e.dirty === true, 15000, 't4 dirty=true');
+        await act({ op: 'run', cmd: 'LINE 0,0 25,25' });
+        await t4Dirty1;
+        suppressAutoSaveAck = true;
+        const t4SaveP = waitForBridgeEvent((e) => e.type === 'ocs:save', 30000, 't4 ocs:save');
+        await act({ op: 'run', cmd: 'QSAVE' });
+        const t4SaveEv = await t4SaveP;
+        // Draw another entity BEFORE acking the earlier save
+        await act({ op: 'run', cmd: 'LINE 25,25 50,50' });
+        sendToFrame('ocs:saved', { ok: true, saveId: t4SaveEv.saveId, name: 'race-guard.dxf' });
+        await new Promise((r) => setTimeout(r, 250));
+        const stAfterStaleAck = await cw.ocsControl.request({ op: 'state' });
+        const staleAckKeptDirty = Boolean(
+          stAfterStaleAck.documents?.find((d) => d.id === stAfterStaleAck.document_id)?.dirty
+        );
+        // Now do a fresh save with auto-ack enabled and verify dirty clears
+        suppressAutoSaveAck = false;
+        const t4CleanP = waitForBridgeEvent((e) => e.type === 'ocs:dirty' && e.dirty === false, 30000, 't4 dirty=false');
+        await act({ op: 'run', cmd: 'QSAVE' });
+        await t4CleanP;
+
+        // Test 4b: omitted readOnly defaults to true (fail-closed)
+        const omittedRoBuf = await (await fetch('./dist/fixtures/viewport_associations.dxf')).arrayBuffer();
+        await openBufAndWait('omitted-ro.dxf', omittedRoBuf, undefined);
+        const t4RoErrP = waitForBridgeEvent((e) => e.type === 'ocs:error' && e.code === 'read_only', 15000, 't4 omitted readOnly');
+        sendToFrame('ocs:request-save');
+        const t4RoErr = await t4RoErrP;
+
+        report.tests.test4_save_id_and_fail_closed_guards = {
+          firstSaveId: t4SaveEv.saveId ?? null,
+          staleAckKeptDirty,
+          freshSaveClearedDirty: true,
+          omittedReadOnlyErrorCode: t4RoErr.code,
+          openTabsCount: stAfterStaleAck.documents?.length ?? null,
+        };
+
+        // Test 5: embedded-image-print.dxf -> open -> ocs:request-save -> reopen -> audit
+        const t5Res = await fetch('./dist/fixtures/embedded-image-print.dxf');
+        if (!t5Res.ok) throw new Error(`Missing fixture embedded-image-print.dxf (${t5Res.status})`);
+        const t5Buf = await t5Res.arrayBuffer();
+        const t5InputBytes = t5Buf.byteLength;
+        const t5OpenMetrics = await openBufAndWait('embedded-image-print.dxf', t5Buf, false);
+        const t5BaseEntities = (await cw.ocsControl.request({ op: 'entities' })).total;
+        const t5BaseAudit = compactAudit(await cw.ocsControl.request({ op: 'audit', target_format: 'dxf' }));
+        const t5SaveP = waitForBridgeEvent((e) => e.type === 'ocs:save', 30000, 't5 ocs:save');
+        sendToFrame('ocs:request-save');
+        const t5SaveEv = await t5SaveP;
+        window.__ocsRoundTripArtifacts['roundtrip-t5-image.dxf'] = toBase64(t5SaveEv.bytes);
+        await openBufAndWait('roundtrip-t5-image.dxf', t5SaveEv.bytes.buffer.slice(0), false);
+        const t5AfterEntities = (await cw.ocsControl.request({ op: 'entities' })).total;
+        const t5AfterAudit = compactAudit(await cw.ocsControl.request({ op: 'audit', target_format: 'dxf' }));
+        report.tests.test5_embedded_image_dxf = {
+          firstFrameAfterLoadMs: t5OpenMetrics.firstFrameAfterLoadMs,
+          inputBytes: t5InputBytes,
+          savedBytes: t5SaveEv.bytes.byteLength,
+          savedSaveId: t5SaveEv.saveId ?? null,
+          baselineEntities: t5BaseEntities,
+          afterReopenEntities: t5AfterEntities,
+          baselineAudit: t5BaseAudit,
+          afterReopenAudit: t5AfterAudit,
+        };
+
+        report.memory = {
+          hostUsedJSHeapBytes: performance.memory?.usedJSHeapSize ?? null,
+          iframeUsedJSHeapBytes: cw.performance?.memory?.usedJSHeapSize ?? null,
+          wasmLinearMemoryBytes: cw.__ocsWasm?.memory?.buffer?.byteLength ?? null,
+        };
+
+        if (new URLSearchParams(window.location.search).get('saveArtifacts') === '1') {
+          const saveRes = await fetch('./__save_artifacts', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(window.__ocsRoundTripArtifacts),
+          });
+          report.savedArtifactsOk = saveRes.ok;
+        }
+
+        lastAutoReportJson = JSON.stringify(report, null, 2);
+        copyReportBtn.hidden = false;
+        appendLog('AUTO-VERIFY', 'COMPLETE', lastAutoReportJson);
+      } catch (err) {
+        report.error = String(err?.stack || err);
+        lastAutoReportJson = JSON.stringify(report, null, 2);
+        copyReportBtn.hidden = false;
+        appendLog('AUTO-VERIFY', 'FAILED', lastAutoReportJson);
+      } finally {
+        autoVerifyBtn.disabled = false;
+        autoVerifyBtn.textContent = '4. Run Auto-Verify';
+      }
+    }
+
+    autoVerifyBtn.addEventListener('click', runAutoVerify);
+
+    window.addEventListener('beforeunload', (e) => {
+      if (isDirty) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    });
+  </script>
+</body>
+</html>

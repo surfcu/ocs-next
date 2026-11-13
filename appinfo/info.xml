@@ -1,0 +1,25 @@
+<?xml version="1.0"?>
+<info xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:noNamespaceSchemaLocation="https://apps.nextcloud.com/schema/apps/info.xsd">
+    <id>opencadstudio</id>
+    <name>Open CAD Studio</name>
+    <summary>2D/3D DWG and DXF CAD viewer and editor powered by Open CAD Studio (WebAssembly)</summary>
+    <description><![CDATA[Open, view, and edit .dwg and .dxf drawings directly from Nextcloud Files in your browser using a bundled WebAssembly build of Open CAD Studio. All rendering and serialization run locally in your browser with conditional ETag conflict protection and version history—no external conversion servers required.]]></description>
+    <version>0.1.0</version>
+    <licence>AGPL-3.0-or-later</licence>
+    <author>Abi</author>
+    <namespace>OpenCadStudio</namespace>
+    <category>files</category>
+    <category>office</category>
+    <dependencies>
+        <nextcloud min-version="31" max-version="31" />
+    </dependencies>
+    <repair-steps>
+        <install>
+            <step>OCA\OpenCadStudio\Migration\RegisterMimeTypes</step>
+        </install>
+        <post-migration>
+            <step>OCA\OpenCadStudio\Migration\RegisterMimeTypes</step>
+        </post-migration>
+    </repair-steps>
+</info>

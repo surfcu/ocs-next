@@ -1,0 +1,83 @@
+# Host Bridge Specification (`?embed=1`)
+
+This document defines the vendor-neutral `window.postMessage` protocol between a parent web host (such as Nextcloud's `opencadstudio` app or `spike/host.html`) and Open CAD Studio running inside a same-origin `<iframe>` with `?embed=1`.
+
+Keeping this protocol generic (modeled on Draw.io's `embed=1` mode, adapted for zero-copy binary `ArrayBuffer` transfers) makes it straightforward to propose upstream to `HakanSeven12/OpenCADStudio` so any web host—Nextcloud, Forgejo, Obsidian, or custom PLM portals—can embed it.
+
+---
+
+## 1. Activation & Security Rules
+
+1. **Activation:** Enabled only when the iframe URL query string contains `embed=1` (e.g., `/apps/opencadstudio/frame?embed=1`). Normal standalone behavior is untouched when `embed=1` is absent.
+   - In `?embed=1` mode, `?file=` deep-links, local OPFS crash-recovery scans, and first-run donation prompts are disabled so the host owns document lifecycle.
+   - `window.ocsControl` automation is disabled in `?embed=1` mode unless `?automation=1` is explicitly present (used by the standalone `spike/host.html` verification harness).
+2. **Origin & Source Verification:**
+   - **Host listener:** Must check `event.origin === window.location.origin` and `event.source === iframe.contentWindow`.
+   - **Iframe listener:** Must check `event.origin === window.location.origin` and `event.source === window.parent`.
+   - When calling `postMessage(payload, targetOrigin, transfer)`, always pass `window.location.origin` as `targetOrigin` (never `'*'`).
+3. **Same-Origin Trust Trade-Off:**
+   - Because `event.origin === window.location.origin` and OPFS/WebGL2 workers are used, the iframe runs same-origin without a restrictive `sandbox` that strips `allow-same-origin`. Consequently, the bundled Open CAD Studio WASM runtime executes in the Nextcloud origin (treat the pinned upstream release and `public/wasm/` assets as trusted first-party code).
+4. **Zero-Copy Binary Transfers:** Drawing payloads (`ArrayBuffer`) are passed in the `transfer` list (`[buffer]`) to avoid copying multi-megabyte DWG files in RAM. On outbound `ocs:save`, the WASM bridge copies serialized bytes into a standalone `Uint8Array` `ArrayBuffer` before transferring so WASM linear memory is never detached.
+
+---
+
+## 2. Message Envelope
+
+Every message is a plain object carrying `source: 'opencadstudio-host'` (parent → iframe) or `source: 'opencadstudio-embed'` (iframe → parent), plus a `type` string.
+
+### Iframe → Host Messages
+
+| `type` | Fields | When emitted |
+| :--- | :--- | :--- |
+| `ocs:progress` | `{ phase: 'wasm', loaded: number, total: number }` | Emitted by `frame-boot.js` while streaming the `.wasm` binary so slow networks reset the host ready watchdog |
+| `ocs:ready` | `{ version: string, capabilities: string[] }` | WASM module initialized and `postMessage` bridge installed (`capabilities` includes `"dwg"`, `"dxf"`, `"readOnly"`, `"save"`, `"saveId"`, `"dirty"`) |
+| `ocs:loaded` | `{ name: string }` | Drawing parsed and opened into the active tab |
+| `ocs:dirty` | `{ dirty: boolean }` | Document modified state changed (drives host `beforeunload` warning; deduplicated) |
+| `ocs:save` | `{ name: string, format: 'dwg' \| 'dxf', saveId: string, buffer: ArrayBuffer }` | Real drawing save (`on_web_save_serialized` with `.dwg`/`.dxf` extension). Non-CAD exports (PDF, PNG, CSV, ZIP) remain normal browser downloads and never emit `ocs:save`. |
+| `ocs:error` | `{ code: string, message: string }` | Runtime or CAD error (see error codes below) |
+
+### Host → Iframe Messages
+
+| `type` | Fields | Purpose |
+| :--- | :--- | :--- |
+| `ocs:open` | `{ name: string, buffer: ArrayBuffer, readOnly?: boolean }` | Load drawing bytes into the editor (replacing prior non-start tabs). **`readOnly` defaults to `true` when omitted (fail-closed).** |
+| `ocs:request-save` | `{ format?: 'dwg' \| 'dxf' }` | Ask the editor to serialize the active drawing and emit `ocs:save` |
+| `ocs:saved` | `{ ok: boolean, saveId?: string, name?: string, error?: string }` | Acknowledge completion (or failure) of a host save. Clears `dirty` **only** when `ok: true` and `saveId` matches an in-flight `PendingSave` whose `tab_id`, `geometry_epoch`, `edit_revision`, and `camera_generation` are still current. |
+
+### `ocs:error` Codes
+
+| `code` | Origin | Meaning |
+| :--- | :--- | :--- |
+| `bundle_missing` | `frame-boot.js` | Prebuilt WASM assets missing under `public/wasm/` |
+| `wasm_unsupported` | `frame-boot.js` | Browser lacks `WebAssembly` |
+| `webgl2_unsupported` | `frame-boot.js` | Browser could not create a `webgl2` context |
+| `wasm_init_failed` | `frame-boot.js` | Failed to fetch or instantiate the WASM module |
+| `gpu_init_failed` | `frame-boot.js` | `wgpu`/WebGL2 surface/adapter/shader failure or WASM panic during boot |
+| `open_failed` | `host_bridge` / `update` | Parser or worker failed to open the supplied drawing bytes |
+| `read_only` | `host_bridge` / `file.rs` | Save attempted while `read_only` is `true` |
+| `save_failed` | `file.rs` | Serialization worker failed to encode `.dwg`/`.dxf` bytes |
+| `host_save_failed` | `host_bridge` / `file.rs` | Host acknowledged `ocs:saved` with `ok: false` |
+
+### Optional Phase 3 Extension (XREFs & Sibling Fonts)
+- **Iframe → Host:** `{ type: 'ocs:fetch-relative', requestId: string, relativePath: string }`
+- **Host → Iframe:** `{ type: 'ocs:relative-resource', requestId: string, ok: boolean, buffer?: ArrayBuffer }`
+
+---
+
+## 3. UI Behavior in `?embed=1` Mode
+
+When `embed=1` is active inside Open CAD Studio:
+- **Save (`Ctrl+S`, `QSAVE`, and toolbar Save):** Serializes the active drawing to bytes in memory and posts `ocs:save` (with `saveId`) to `window.parent` instead of triggering a browser `<a download>` or File System Access picker. If `readOnly: true`, Save emits `ocs:error` (`read_only`).
+- **Non-CAD Exports (PDF, PNG, CSV, ZIP):** Routed through normal `sys::download_bytes` browser downloads and never intercepted as `ocs:save`.
+- **Dirty Tracking & Revision Guard:** Emits `ocs:dirty: { dirty: true }` when edits occur. `finalize_web_save` intentionally leaves `dirty = true` until `ocs:saved: { ok: true, saveId }` arrives **and** the target tab's `(geometry_epoch, edit_revision, camera_generation)` still matches the serialized snapshot. Any edit performed while a save is in flight keeps `dirty = true`.
+
+---
+
+## 4. Reference Rust Architecture (`patches/0001-web-embed-bridge.patch`)
+
+Upstream Open CAD Studio already polls web queues every 50 ms via `Message::PollWebControl` in `src/app/view/mod.rs` and `src/app/update/mod.rs`. The `?embed=1` patch plugs cleanly into that existing architecture:
+
+1. `src/io/host_bridge.rs` installs a `window` `"message"` listener (verifying `ev.origin()`, `ev.source == window.parent`, and `data.source == "opencadstudio-host"`), enqueues `HostCommand::{Open, RequestSave, SaveAck}` into a `Mutex<VecDeque<HostCommand>>`, tracks in-flight `PendingSave` snapshots keyed by monotonic `saveId`, and provides `emit_loaded`, `emit_dirty`, `emit_error`, and `emit_save`.
+2. `src/app/mod.rs` (`boot_web()`) suppresses startup modals and OPFS/URL deep-links in embed mode, disables `ocsControl` unless `?automation=1` is set, and calls `host_bridge::install()`.
+3. `src/app/update/file.rs` (`poll_embed_bridge()`) drains commands from `Message::PollWebControl`, replaces prior non-start tabs on `Open`, routes `.dwg`/`.dxf` saves in `on_web_save_serialized` through `host_bridge::emit_save` (leaving non-CAD exports on `download_bytes`), and verifies `saveId` + snapshot epochs on `SaveAck` before clearing `tab.dirty`.
+4. `src/sys.rs` forwards `set_unsaved_changes_warning` to `host_bridge::emit_dirty`.

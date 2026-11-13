@@ -1,0 +1,19 @@
+# Build & dependency directories
+/node_modules/
+/vendor/
+/js/
+/spike/dist/
+/public/wasm/*
+!/public/wasm/.gitkeep
+!/public/wasm/.htaccess
+
+# Rust / Trunk artifacts if run locally
+target/
+dist/
+
+# OS & editor files
+.DS_Store
+*.swp
+*~
+.idea/
+.vscode/

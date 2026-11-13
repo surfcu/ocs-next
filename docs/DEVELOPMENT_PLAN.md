@@ -1,0 +1,125 @@
+# Open CAD Studio for Nextcloud: Development Plan
+
+## Goal and Scope
+The app (`opencadstudio`) opens a `.dwg` or `.dxf` from Nextcloud Files inside a bundled copy of Open CAD Studio's web build and saves edits back over WebDAV as a new file version. It is a thin integration: **all CAD logic stays upstream**, with zero server-side conversion daemons.
+
+The plan has five phases. **Phase 0** is an isolated browser spike that determines the exact shape of the rest of the work, because Open CAD Studio's web build today opens files via local browser pickers and saves them as local downloads.
+
+### In scope for personal use
+- Open DWG/DXF from Nextcloud Files — view-only first, then edit and save back
+- Automatic file version on every save, conditional `ETag` conflict protection, plus TTL heartbeat locking while open
+- One target Nextcloud major version initially (the one you run)
+
+### Deferred until publishing
+- Public share links, preview/thumbnail generation, translations, admin settings UI
+- Multi-version Nextcloud compatibility matrix, app store signing
+
+### Out of scope
+- Real-time collaborative co-editing
+- Any fork of the CAD engine beyond a tiny, vendor-neutral, upstreamable host bridge
+
+---
+
+## Architecture
+Four clean pieces, all served from your own Nextcloud origin so drawings never leave your server:
+
+| Piece | What it is | Responsibility |
+| :--- | :--- | :--- |
+| **App shell** | PHP controller + small JS host entry (`editor-host.js`) | Registers the Files action, fetches/writes bytes via WebDAV (`If-Match` ETag), handles locks & conflict modals |
+| **Isolated iframe (`/frame`)** | Minimal PHP template serving Trunk entry inside a same-origin `<iframe>` | Scopes `'wasm-unsafe-eval'` CSP to the editor frame only; isolates `iced`/`wgpu` canvas, hotkeys, and WASM memory |
+| **Editor bundle** | Open CAD Studio web build (`wasm32-unknown-unknown`), pinned release | All 2D/3D viewing, drafting, and DWG/DXF serialization |
+| **Host bridge (`postMessage`)** | Generic `?embed=1` message boundary (`docs/HOST_BRIDGE_SPEC.md`) | Transfers file `ArrayBuffer`s in, emits dirty state and saved `ArrayBuffer`s out |
+
+### Data flow for opening & saving a drawing
+1. Clicking a `.dwg` or `.dxf` in Nextcloud Files navigates to `/apps/opencadstudio/edit/{fileId}`.
+2. The outer shell mounts `<iframe src="/apps/opencadstudio/frame?embed=1">` and concurrently fetches the file bytes over WebDAV (`GET`), recording its `ETag` and write permissions.
+3. Once the WASM bundle emits `ocs:ready`, the host transfers the file's `ArrayBuffer` into the iframe via `ocs:open` (along with filename and `readOnly` flag).
+4. In embed mode, `Ctrl+S` / Save inside Open CAD Studio routes the serialized bytes back to the parent frame via `ocs:save` instead of triggering a browser download.
+5. For in-place saves, the host sends a WebDAV `PUT` with `If-Match: <recorded-etag>`, updating the recorded `ETag` from the response; if Nextcloud returns `412 Precondition Failed` (or when `.dwg` "Save as copy" safety mode is active), the host writes a timestamped sibling copy instead of overwriting silently.
+6. Nextcloud's built-in `files_versions` app preserves the prior version automatically on every in-place `PUT`.
+
+---
+
+## Phase 0: Embedding Spike ✅
+Prove in a standalone static server (`spike/host.html`, outside Nextcloud) that a host page can push bytes into Open CAD Studio's web build and get undamaged saved bytes back. Detailed findings and metrics are recorded in [`docs/PHASE_0_REPORT.md`](PHASE_0_REPORT.md).
+
+- [x] Build the web version locally from a pinned upstream tag/commit (`./spike/build-ocs-wasm.sh`, pinned to `v2026.45` / `fb0a667e269b6c924233ecd450a11dd7cba40eea`) and verify static serving (`Content-Type: application/wasm`)
+- [x] Inspect upstream `Cargo.toml` and web entrypoints:
+  - Locate file-open (`Message::WebFileDropped` / worker parse) and file-save (`on_save_file` / `sys::download_bytes`) code paths
+  - Verify `wgpu`/`iced` backend configuration on `wasm32` (`features = ["webgl", "fira-sans"]`, `Backend::Hardware(Api::OpenGL)`)
+  - Check bundled fallback fonts (embedded LFF + 18 Noto TTF subsets in `fonts/` + `font_register` control op)
+- [x] Check upstream hooks (`?file=`, `window.ocsControl`, `window.openCadStudioSaveFile`)
+- [x] Prototype the `?embed=1` `window.postMessage` bridge (`ocs:ready`, `ocs:open`, `ocs:loaded`, `ocs:dirty`, `ocs:save`, `ocs:request-save`, `ocs:saved`, `ocs:error`) in `patches/0001-web-embed-bridge.patch`, routing internal `Save` / `Ctrl+S` / `QSAVE` through the bridge and gating dirty reset on `ocs:saved`
+- [x] Round-trip three representative drawings (`viewport_associations.dxf`, `page-setups-metric.dwg`, `page-setups-metric.dxf`) + `readOnly`/failed-save guards through `spike/host.html`:
+  - Verified embedded `audit` (`0` errors, `0` warnings, `0` dropped records), `.dwg` `AC1027` header + PNG preview, and `zoom_extents` render; external desktop CAD `AUDIT` / `RECOVER` remains part of Phase 3 before lifting the `.dwg` Save-as-copy default
+- [x] Record `.wasm` size (raw, `wasm-opt -Oz`, and `gzip`), cold load time (`561 ms`), WASM linear memory (`84.0 MiB`), and JS heap memory (`16.7 MiB`) in `docs/PHASE_0_REPORT.md`
+- [x] Independently verify round-tripped `.dxf` exports with `ezdxf` (`0` `doc.audit()` errors across all fixtures) and capture `AC1027` + embedded PNG signature checks on `.dwg`
+
+### Bridge options, in order of preference
+| Option | How | Trade-off |
+| :--- | :--- | :--- |
+| **1. Upstream `?embed=1` feature** | Small, vendor-neutral `window.postMessage` bridge in Rust (`docs/HOST_BRIDGE_SPEC.md`) | Cleanest; reusable by Nextcloud, Forgejo, Obsidian, or any web portal |
+| **2. Local patch (`patches/*.patch`)** | Same Rust diff applied cleanly by `spike/build-ocs-wasm.sh` onto a pinned tag | Works immediately while upstream PR is reviewed; small rebase surface |
+| **3. JS DOM interception** | Monkey-patch `<input type="file">` and `URL.createObjectURL` / `<a download>` | Zero Rust edits, but brittle across `iced`/`rfd` upgrades and blind to dirty state |
+
+**Exit gate:** **Conditionally Passed** for `.dxf` round-trips (`ezdxf` `doc.audit()` = `0` errors) and `?embed=1` bridge safety guards; external desktop CAD (`AutoCAD` / `BricsCAD` / `ODA`) `AUDIT`/`RECOVER` for `.dwg` remains required in Phase 3 before allowing in-place `.dwg` overwrites.
+
+---
+
+## Phase 1: View-Only Nextcloud App
+Clicking a drawing in Nextcloud Files opens it inside the iframe editor in read-only mode. Useful immediately with zero data-loss risk. Rough effort: **1 weekend**.
+
+- [x] Verify Nextcloud app skeleton (`appinfo/info.xml`, `Application.php`, `routes.php`, `EditorController.php`, Vite build)
+- [x] Run `./spike/build-ocs-wasm.sh --install-app` to populate `public/wasm/`
+- [x] Confirm Nextcloud maps `.dwg` (`image/vnd.dwg`, `application/acad`) and `.dxf` (`image/vnd.dxf`, `application/dxf`); register custom MIME mappings if missing
+- [x] Wire `@nextcloud/files` file action (`src/files-action.js`) matching your target Nextcloud server version, keeping this file minimal (~40 lines) to isolate version-specific API churn
+- [x] Verify `/apps/opencadstudio/frame` serves `EmptyContentSecurityPolicy` with `$csp->allowEvalWasm(true)` (`'wasm-unsafe-eval'`), `worker-src 'self' blob:`, and `frame-ancestors 'self'`—without altering global Nextcloud CSP
+- [x] Stream drawing bytes via WebDAV `GET` in `src/editor-host.js` and pass to iframe with `readOnly: true`
+- [x] Surface clear host error states for unsupported WebGPU/WebGL2 browsers, 404/permission errors, or corrupt CAD files
+
+**Exit gate:** Every drawing in your test folders opens cleanly from Nextcloud Files on desktop and one mobile browser. *(Verified on Nextcloud `31.0.14.1`; see [PHASE_1_REPORT.md](PHASE_1_REPORT.md).)*
+
+---
+
+## Phase 2: Safe Save-Back & Locking
+Edits write back to Nextcloud safely: never over a file changed concurrently, and always with version recovery. Rough effort: **1–2 weekends**.
+
+- [ ] Enable `ocs:save` → WebDAV `PUT` with `If-Match: <recorded-etag>`
+- [ ] On HTTP `412 Precondition Failed` (ETag mismatch), prompt and save as a timestamped copy instead of overwriting
+- [ ] Default **`.dwg` to "Save as copy"** until Phase 3 proves clean round-trips; allow in-place conditional save for `.dxf`
+- [ ] Confirm `files_versions` records every in-place save and test restoring a prior version from the Files sidebar
+- [ ] Acquire a **time-bounded TTL lock** (e.g., 15 min via `files_lock` / WebDAV `LOCK`) refreshed by a 3-minute JS heartbeat while open, plus best-effort release on close (avoids permanent stale locks on tab crash)
+- [ ] Force `readOnly: true` when user lacks write permissions or another user holds an active lock
+- [ ] Wire `ocs:dirty` to a `beforeunload` unsaved-changes guard
+- [ ] Add "New DXF drawing" template entry to the Nextcloud Files `+ New` menu
+
+**Exit gate:** Edit, save, reopen, version restore, and simulated concurrent edit conflicts all pass with zero lost updates.
+
+---
+
+## Phase 3: Hardening & Upstream Collaboration
+Dogfood on real drawings for several weeks and contribute back upstream. Decides whether to publish publicly.
+
+- [ ] Maintain a round-trip test log: file, DWG version (R14–R2018), entity types, `AUDIT` result, and visual fidelity
+- [ ] File minimal reproducible DWG/DXF round-trip bug reports upstream
+- [ ] Submit the `?embed=1` `postMessage` bridge upstream if still maintained in `patches/`
+- [ ] Document the release bump runbook: update pinned `OCS_REF` tag, run `./spike/build-ocs-wasm.sh`, re-run round-trip `AUDIT` suite
+- [ ] Profile memory/load time on large drawings (20–50 MB+) and add a configurable file-size warning prompt before transfer
+- [ ] Explore resolving sibling XREFs and custom `.shx`/`.ctb` files in the same Nextcloud folder via optional `ocs:fetch-relative` host bridge messages
+
+**Exit gate:** One month of real-world usage with zero damaged drawings, and the bridge merged upstream or stable as a <150-line patch.
+
+---
+
+## Phase 4: Publishing (Optional)
+Packaging, licensing polish, and store release once Phase 3 earns confidence.
+
+- [ ] Verify license notices: outer Nextcloud app (`AGPL-3.0-or-later` in `info.xml`) + bundled Open CAD Studio WASM assets (`GPL-3.0` LICENSE + upstream source tag/patch link, compatible via GPLv3/AGPLv3 §13)
+- [ ] Declare `<nextcloud min-version="..." max-version="..." />` and test both bounds in Docker
+- [ ] Package prebuilt `public/wasm/` assets in the release tarball so Nextcloud admins need no Rust toolchain
+- [ ] Display a clear beta/backup recommendation banner matching upstream guidance
+- [ ] Add view-only support for public Nextcloud share links
+- [ ] Add l10n strings, screenshots, `CHANGELOG.md`, and a GitHub issue template requesting Nextcloud + upstream Open CAD Studio versions
+- [ ] Register app ID, sign archive, publish to Nextcloud App Store, and share with the Open CAD Studio community
+
+**Exit gate:** Clean 1-click install from the Nextcloud App Store works out of the box on a fresh Nextcloud instance.
