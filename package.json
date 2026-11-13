@@ -1,6 +1,6 @@
 {
   "name": "opencadstudio",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "Open CAD Studio WebAssembly integration for Nextcloud",
   "license": "AGPL-3.0-or-later",

@@ -5,7 +5,7 @@
     <name>Open CAD Studio</name>
     <summary>2D/3D DWG and DXF CAD viewer and editor powered by Open CAD Studio (WebAssembly)</summary>
     <description><![CDATA[Open, view, and edit .dwg and .dxf drawings directly from Nextcloud Files in your browser using a bundled WebAssembly build of Open CAD Studio. All rendering and serialization run locally in your browser with conditional ETag conflict protection and version history—no external conversion servers required.]]></description>
-    <version>0.1.0</version>
+    <version>0.2.0</version>
     <licence>AGPL-3.0-or-later</licence>
     <author>Abi</author>
     <namespace>OpenCadStudio</namespace>

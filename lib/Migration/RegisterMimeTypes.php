@@ -87,5 +87,9 @@ class RegisterMimeTypes implements IRepairStep {
             return;
         }
         $output->info('Updated ' . basename($path) . ' with Open CAD Studio CAD MIME entries.');
+        $output->info(
+            'Run `php occ maintenance:mimetype:update-js` (and `php occ maintenance:mimetype:update-db --repair-filecache` '
+            . 'for existing files) if Nextcloud clients or filecache still report stale CAD MIME types.'
+        );
     }
 }

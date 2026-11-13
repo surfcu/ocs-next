@@ -221,6 +221,77 @@ if (( INSTALL_APP == 1 )); then
     mkdir -p "${APP_WASM_DIR}"
     find "${APP_WASM_DIR}" -mindepth 1 ! -name '.gitkeep' ! -name '.htaccess' -exec rm -rf {} +
     cp -a "${TRUNK_OUT}/." "${APP_WASM_DIR}/"
+
+    OCS_COMMIT="$(git -C "${VENDOR_DIR}" rev-parse HEAD 2>/dev/null || echo unknown)"
+    python3 - "${TRUNK_OUT}" "${APP_WASM_DIR}" "${OCS_REF}" "${OCS_COMMIT}" <<'PY'
+import hashlib
+import json
+import pathlib
+import re
+import sys
+
+trunk_out = pathlib.Path(sys.argv[1])
+app_wasm = pathlib.Path(sys.argv[2])
+ocs_ref = sys.argv[3]
+ocs_commit = sys.argv[4]
+
+index_html = (trunk_out / "index.html").read_text(encoding="utf-8")
+js_match = re.search(r"from\s+['\"]\.\/(OpenCADStudio-[0-9a-f]+\.js)['\"]", index_html)
+wasm_match = re.search(r"module_or_path:\s*['\"]\.\/(OpenCADStudio-[0-9a-f]+_bg\.wasm)['\"]", index_html)
+if not js_match or not wasm_match:
+    sys.exit("Failed to extract paired JS/WASM filenames from index.html")
+
+js_name = js_match.group(1)
+wasm_name = wasm_match.group(1)
+if not (app_wasm / js_name).is_file() or not (app_wasm / wasm_name).is_file():
+    sys.exit(f"Missing paired bundle files in {app_wasm}: {js_name}, {wasm_name}")
+
+hasher = hashlib.sha256()
+for rel in (
+    "ocs-parse-worker.js",
+    "worker_pkg/ocs_web_worker.js",
+    "worker_pkg/ocs_web_worker_bg.wasm",
+):
+    target = trunk_out / rel
+    if not target.is_file():
+        sys.exit(f"Missing worker file for version hash: {target}")
+    hasher.update(rel.encode("utf-8"))
+    hasher.update(b"\0")
+    hasher.update(target.read_bytes())
+
+worker_version = hasher.hexdigest()[:12]
+
+worker_js_path = app_wasm / "ocs-parse-worker.js"
+worker_js = worker_js_path.read_text(encoding="utf-8")
+updated_worker_js, sub_count = re.subn(
+    r"(\./worker_pkg/ocs_web_worker(?:_bg\.wasm|\.js)\?v=\d+)(?:&b=[0-9a-f]+)?",
+    rf"\1&b={worker_version}",
+    worker_js,
+)
+if sub_count != 2:
+    sys.exit(f"Expected 2 worker_pkg URLs in ocs-parse-worker.js, patched {sub_count}")
+worker_js_path.write_text(updated_worker_js, encoding="utf-8")
+
+manifest = {
+    "js": js_name,
+    "wasm": wasm_name,
+    "workerVersion": worker_version,
+    "ocsRef": ocs_ref,
+    "ocsCommit": ocs_commit,
+}
+(app_wasm / "asset-manifest.json").write_text(
+    json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+)
+print(f"Wrote {app_wasm / 'asset-manifest.json'} (workerVersion={worker_version})")
+PY
+
+    rm -f \
+        "${APP_WASM_DIR}/index.html" \
+        "${APP_WASM_DIR}/ocs-control.js" \
+        "${APP_WASM_DIR}/sw.js" \
+        "${APP_WASM_DIR}/app.webmanifest" \
+        "${APP_WASM_DIR}/fonts/generate.sh"
+
     chmod -R a+rX "${APP_WASM_DIR}"
     echo "Installed web bundle into Nextcloud app asset folder: ${APP_WASM_DIR}"
 fi

@@ -71,10 +71,48 @@ cmd_up() {
     "
     docker exec -u www-data "${CONTAINER_NAME}" php occ files:scan --all
 
+    echo "Waiting for Apache HTTP endpoint before configuring test users and shares..."
+    for _ in $(seq 1 30); do
+        if curl -fsS "http://127.0.0.1:${NC_PORT}/status.php" >/dev/null 2>&1; then
+            break
+        fi
+        sleep 1
+    done
+
+    echo "Staging Phase 2 test users and shares..."
+    if ! docker exec -u www-data "${CONTAINER_NAME}" php occ user:info viewer >/dev/null 2>&1; then
+        docker exec -e OC_PASS=viewerpass123! -u www-data "${CONTAINER_NAME}" \
+            php occ user:add --password-from-env --display-name="CAD Viewer" viewer >/dev/null
+    fi
+    if ! docker exec -u www-data "${CONTAINER_NAME}" php occ user:info editor2 >/dev/null 2>&1; then
+        docker exec -e OC_PASS=editorpass123! -u www-data "${CONTAINER_NAME}" \
+            php occ user:add --password-from-env --display-name="CAD Editor 2" editor2 >/dev/null
+    fi
+
+    EXISTING_SHARES=$(curl -fsS -u "${NC_USER}:${NC_PASS}" -H "OCS-APIREQUEST: true" \
+        "http://127.0.0.1:${NC_PORT}/ocs/v2.php/apps/files_sharing/api/v1/shares?path=/CAD/viewport_associations.dxf&format=json" || true)
+    if ! grep -q '"share_with":"viewer"' <<< "${EXISTING_SHARES}"; then
+        curl -fsS -u "${NC_USER}:${NC_PASS}" -H "OCS-APIREQUEST: true" -X POST \
+            -d "path=/CAD/viewport_associations.dxf" \
+            -d "shareType=0" \
+            -d "shareWith=viewer" \
+            -d "permissions=1" \
+            "http://127.0.0.1:${NC_PORT}/ocs/v2.php/apps/files_sharing/api/v1/shares?format=json" >/dev/null
+    fi
+    if ! grep -q '"share_with":"editor2"' <<< "${EXISTING_SHARES}"; then
+        curl -fsS -u "${NC_USER}:${NC_PASS}" -H "OCS-APIREQUEST: true" -X POST \
+            -d "path=/CAD/viewport_associations.dxf" \
+            -d "shareType=0" \
+            -d "shareWith=editor2" \
+            -d "permissions=19" \
+            "http://127.0.0.1:${NC_PORT}/ocs/v2.php/apps/files_sharing/api/v1/shares?format=json" >/dev/null
+    fi
+
     echo "Nextcloud dev instance ready:"
-    echo "  URL:  http://127.0.0.1:${NC_PORT}"
-    echo "  User: ${NC_USER}"
-    echo "  Pass: ${NC_PASS}"
+    echo "  URL:     http://127.0.0.1:${NC_PORT}"
+    echo "  Admin:   ${NC_USER} / ${NC_PASS}"
+    echo "  Viewer:  viewer / viewerpass123! (read-only share)"
+    echo "  Editor2: editor2 / editorpass123! (read-write share)"
 }
 
 cmd_down() {

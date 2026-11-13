@@ -6,7 +6,8 @@
  * - Writes saves (Phase 2+) via mandatory If-Match WebDAV PUT or collision-safe Save as copy.
  */
 import axios from '@nextcloud/axios'
-import { generateRemoteUrl } from '@nextcloud/router'
+import { getRequestToken } from '@nextcloud/auth'
+import { generateRemoteUrl, generateUrl } from '@nextcloud/router'
 
 function encodeDavPath(relativePath) {
   return relativePath
@@ -37,7 +38,24 @@ function unescapeXmlEntities(value) {
     .replace(/&amp;/g, '&')
 }
 
-async function fetchPropfindEtag(url) {
+function getOrCreateTabId() {
+  const key = 'ocs_editor_tab_id'
+  try {
+    const existing = window.sessionStorage.getItem(key)
+    if (existing && /^[a-zA-Z0-9_-]{8,64}$/.test(existing)) {
+      return existing
+    }
+    const bytes = new Uint8Array(12)
+    window.crypto.getRandomValues(bytes)
+    const id = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
+    window.sessionStorage.setItem(key, id)
+    return id
+  } catch {
+    return `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`
+  }
+}
+
+async function fetchPropfindMeta(url) {
   try {
     const res = await axios.request({
       method: 'PROPFIND',
@@ -46,14 +64,26 @@ async function fetchPropfindEtag(url) {
         Depth: '0',
         'Content-Type': 'application/xml; charset=utf-8',
       },
-      data: '<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:getetag/></d:prop></d:propfind>',
+      data: '<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns"><d:prop><d:getetag/><d:getcontentlength/><oc:fileid/></d:prop></d:propfind>',
       responseType: 'text',
     })
     const xml = typeof res.data === 'string' ? res.data : ''
-    const match = xml.match(/<(?:[a-zA-Z0-9_-]+:)?getetag\b[^>]*>([^<]+)<\/(?:[a-zA-Z0-9_-]+:)?getetag>/i)
-    return match ? unescapeXmlEntities(match[1].trim()) : null
+    const etagMatch = xml.match(
+      /<(?:[a-zA-Z0-9_-]+:)?getetag\b[^>]*>([^<]+)<\/(?:[a-zA-Z0-9_-]+:)?getetag>/i
+    )
+    const sizeMatch = xml.match(
+      /<(?:[a-zA-Z0-9_-]+:)?getcontentlength\b[^>]*>([0-9]+)<\/(?:[a-zA-Z0-9_-]+:)?getcontentlength>/i
+    )
+    const idMatch = xml.match(
+      /<(?:[a-zA-Z0-9_-]+:)?fileid\b[^>]*>([0-9]+)<\/(?:[a-zA-Z0-9_-]+:)?fileid>/i
+    )
+    return {
+      etag: etagMatch ? unescapeXmlEntities(etagMatch[1].trim()) : null,
+      size: sizeMatch ? Number(sizeMatch[1]) : null,
+      fileId: idMatch ? Number(idMatch[1]) : null,
+    }
   } catch {
-    return null
+    return { etag: null, size: null, fileId: null }
   }
 }
 
@@ -64,6 +94,8 @@ const ERROR_TITLES = {
   wasm_init_failed: 'Failed to initialize editor',
   gpu_init_failed: 'Graphics initialization failed',
   open_failed: 'Unable to open drawing',
+  save_failed: 'Failed to export drawing',
+  host_save_failed: 'Save failed',
   ready_timeout: 'Editor took too long to start',
   load_timeout: 'Drawing took too long to open',
 }
@@ -72,21 +104,41 @@ document.addEventListener('DOMContentLoaded', () => {
   const root = document.getElementById('ocs-host-root')
   if (!root) return
 
-  const fileName = root.dataset.fileName || 'drawing.dxf'
-  const relativePath = root.dataset.relativePath || fileName
+  const originalFileId = Number(root.dataset.fileId || 0) || null
+  let activeFileId = originalFileId
+  const originalFileName = root.dataset.fileName || 'drawing.dxf'
+  let activeFileName = originalFileName
+  const originalRelativePath = root.dataset.relativePath || originalFileName
+  let activeRelativePath = originalRelativePath
   const userId = root.dataset.userId || ''
   const canWrite = root.dataset.canWrite === '1'
   const viewOnly = root.dataset.viewOnly !== '0'
-  const effectiveReadOnly = viewOnly || !canWrite
-  const expectedExt = extractExtension(fileName)
+  let lockedBy = root.dataset.lockedBy || ''
+  let effectiveReadOnly = viewOnly || !canWrite || Boolean(lockedBy)
+  const expectedExt = extractExtension(originalFileName)
   const isDwg = expectedExt === 'dwg'
+  let editingOriginalDwg = isDwg
+  let lockLost = false
+  let lockToken = null
+  let lockHeartbeatTimer = null
+  let lockReady = effectiveReadOnly
+  let canTakeOverLock = false
+  let takeOverInFlight = false
+  let lockReacquireInFlight = false
+  let pageHidden = false
+  let lockExpiresAtMs = 0
+  let consecutiveHeartbeatFailures = 0
+  const tabId = getOrCreateTabId()
 
   const frame = document.getElementById('ocs-editor-frame')
+  const filenameEl = document.getElementById('ocs-filename')
   const modeBadge = document.getElementById('ocs-mode-badge')
   const statusEl = document.getElementById('ocs-status')
+  const takeOverBtn = document.getElementById('ocs-takeover-btn')
   const saveCopyWrap = document.getElementById('ocs-save-copy-wrap')
   const saveBtn = document.getElementById('ocs-save-btn')
   const saveCopyCheck = document.getElementById('ocs-save-as-copy')
+  const saveCopyLabel = document.getElementById('ocs-save-copy-label')
 
   const hostErrorEl = document.getElementById('ocs-host-error')
   const hostErrorTitleEl = document.getElementById('ocs-host-error-title')
@@ -95,26 +147,93 @@ document.addEventListener('DOMContentLoaded', () => {
   const retryBtn = document.getElementById('ocs-error-retry-btn')
   const dismissBtn = document.getElementById('ocs-error-dismiss-btn')
 
-  if (modeBadge) {
-    modeBadge.textContent = effectiveReadOnly ? 'View-only' : 'Editable'
-  }
-  if (!viewOnly && canWrite) {
-    if (saveCopyWrap) saveCopyWrap.hidden = false
-    if (saveBtn) saveBtn.hidden = false
-  }
-  if (saveCopyCheck) {
-    saveCopyCheck.checked = isDwg
-    saveCopyCheck.disabled = effectiveReadOnly
-  }
+  const conflictModal = document.getElementById('ocs-conflict-modal')
+  const conflictTitleEl = document.getElementById('ocs-conflict-title')
+  const conflictMessageEl = document.getElementById('ocs-conflict-message')
+  const conflictSaveCopyBtn = document.getElementById('ocs-conflict-save-copy-btn')
+  const conflictCancelBtn = document.getElementById('ocs-conflict-cancel-btn')
 
   let currentEtag = null
+  let currentSize = null
   let pendingOpenBuffer = null
   let frameReady = false
+  let loaded = false
   let isDirty = false
   let readyWatchdog = null
   let openWatchdog = null
+  let requestSaveInFlight = false
+  let saveRequestPending = false
+  let saveQueueRunning = false
+  let pendingSaveBatch = null
 
   const davBase = `${generateRemoteUrl('dav')}/files/${encodeURIComponent(userId)}`
+
+  function refreshModeUi() {
+    if (filenameEl) {
+      filenameEl.textContent = activeFileName
+      filenameEl.title = activeFileName
+    }
+    if (modeBadge) {
+      modeBadge.classList.remove('is-editable', 'is-locked')
+      if (effectiveReadOnly) {
+        modeBadge.textContent = lockedBy ? `View-only (Locked by ${lockedBy})` : 'View-only'
+        if (lockedBy) modeBadge.classList.add('is-locked')
+      } else if (lockLost) {
+        modeBadge.textContent = 'Copy-only (Lock lost)'
+        modeBadge.classList.add('is-locked')
+      } else {
+        modeBadge.textContent = 'Editable'
+        modeBadge.classList.add('is-editable')
+      }
+    }
+    if (effectiveReadOnly) {
+      if (takeOverBtn) {
+        takeOverBtn.hidden = !canTakeOverLock
+        takeOverBtn.disabled = !canTakeOverLock || takeOverInFlight
+      }
+      if (saveCopyWrap) saveCopyWrap.hidden = true
+      if (saveCopyCheck) {
+        saveCopyCheck.checked = false
+        saveCopyCheck.disabled = true
+      }
+      if (saveBtn) {
+        saveBtn.hidden = true
+        saveBtn.disabled = true
+      }
+      return
+    }
+    if (takeOverBtn) {
+      takeOverBtn.hidden = true
+      takeOverBtn.disabled = true
+    }
+    if (saveCopyWrap) saveCopyWrap.hidden = false
+    if (saveCopyCheck) {
+      if (editingOriginalDwg) {
+        saveCopyCheck.checked = true
+        saveCopyCheck.disabled = true
+        if (saveCopyLabel) {
+          saveCopyLabel.textContent = 'Save as copy (required for original .dwg)'
+        }
+      } else if (lockLost) {
+        saveCopyCheck.checked = true
+        saveCopyCheck.disabled = true
+        if (saveCopyLabel) {
+          saveCopyLabel.textContent = 'Save as copy (edit lock lost)'
+        }
+      } else {
+        saveCopyCheck.disabled = false
+        if (saveCopyLabel) {
+          saveCopyLabel.textContent = isDwg ? 'Save as new copy' : 'Save as copy'
+        }
+      }
+    }
+    if (saveBtn) {
+      saveBtn.hidden = false
+      saveBtn.disabled = !loaded || saveQueueRunning || lockReacquireInFlight
+    }
+  }
+
+  refreshModeUi()
 
   function clearHostError() {
     if (hostErrorEl) hostErrorEl.hidden = true
@@ -198,22 +317,329 @@ document.addEventListener('DOMContentLoaded', () => {
     )
   }
 
+  function clearHeartbeat() {
+    if (lockHeartbeatTimer !== null) {
+      window.clearInterval(lockHeartbeatTimer)
+      lockHeartbeatTimer = null
+    }
+  }
+
+  function recordAcquiredLock(data) {
+    lockToken = data.token
+    const expiresAtSec = Number(data?.expiresAt || 0)
+    const ttlSec = Number(data?.ttlSeconds || 900)
+    lockExpiresAtMs = expiresAtSec > 0 ? expiresAtSec * 1000 : Date.now() + ttlSec * 1000
+    consecutiveHeartbeatFailures = 0
+  }
+
+  function clearActiveLockState() {
+    clearHeartbeat()
+    lockToken = null
+    lockExpiresAtMs = 0
+    consecutiveHeartbeatFailures = 0
+  }
+
+  async function releaseLockById(fileIdToRelease, tokenToRelease) {
+    if (!fileIdToRelease || !tokenToRelease) return
+    try {
+      await axios.post(
+        generateUrl('/apps/opencadstudio/lock/{fileId}/release', { fileId: fileIdToRelease }),
+        { token: tokenToRelease }
+      )
+    } catch {
+      // Best effort
+    }
+  }
+
+  function releaseLockKeepalive() {
+    pageHidden = true
+    const fileIdToRelease = activeFileId
+    const token = lockToken
+    clearActiveLockState()
+    if (!fileIdToRelease || !token) return
+    const csrf = typeof getRequestToken === 'function' ? getRequestToken() : null
+    if (!csrf || typeof window.fetch !== 'function') return
+    const url = generateUrl('/apps/opencadstudio/lock/{fileId}/release', {
+      fileId: fileIdToRelease,
+    })
+    window
+      .fetch(url, {
+        method: 'POST',
+        credentials: 'same-origin',
+        keepalive: true,
+        headers: {
+          'Content-Type': 'application/json',
+          requesttoken: csrf,
+        },
+        body: JSON.stringify({ token }),
+      })
+      .catch(() => {})
+  }
+
+  function formatContentionLabel(data) {
+    if (data?.sameUserOtherTab) return 'another tab'
+    return data?.holderDisplayName || data?.holderUid || 'another user'
+  }
+
+  async function handleLostHeartbeat(httpStatus, data) {
+    clearActiveLockState()
+    if (httpStatus === 401 || httpStatus === 403 || httpStatus === 404) {
+      lockLost = true
+      refreshModeUi()
+      if (statusEl) {
+        statusEl.textContent =
+          httpStatus === 404
+            ? 'Drawing removed on server — saves will create a copy'
+            : 'Write access lost — saves will create a copy'
+      }
+      return
+    }
+
+    const davUrl = `${davBase}/${encodeDavPath(activeRelativePath)}`
+    const latestMeta = await fetchPropfindMeta(davUrl)
+    const etagMatches = Boolean(latestMeta.etag && currentEtag && latestMeta.etag === currentEtag)
+    const sizeMatches =
+      currentSize === null || latestMeta.size === null || latestMeta.size === currentSize
+
+    // Only attempt re-acquire on TTL expiry / bfcache restore (409) when the server file is unchanged.
+    if (httpStatus === 409 && etagMatches && sizeMatches && activeFileId) {
+      try {
+        const res = await axios.post(
+          generateUrl('/apps/opencadstudio/lock/{fileId}/acquire', { fileId: activeFileId }),
+          { tabId }
+        )
+        if (res.data?.acquired && res.data?.token) {
+          const recheckMeta = await fetchPropfindMeta(davUrl)
+          const recheckSizeOk =
+            currentSize === null || recheckMeta.size === null || recheckMeta.size === currentSize
+          if (recheckMeta.etag && currentEtag && recheckMeta.etag === currentEtag && recheckSizeOk) {
+            recordAcquiredLock(res.data)
+            lockLost = false
+            lockedBy = ''
+            startHeartbeat(res.data.heartbeatSeconds)
+            refreshModeUi()
+            return
+          }
+          await releaseLockById(activeFileId, res.data.token)
+        } else if (res.data) {
+          lockedBy = formatContentionLabel(res.data)
+        }
+      } catch (err) {
+        if (err?.response?.status === 423) {
+          lockedBy = formatContentionLabel(err.response.data)
+        }
+      }
+    } else if (httpStatus === 423) {
+      lockedBy = formatContentionLabel(data)
+    }
+
+    lockLost = true
+    refreshModeUi()
+    if (statusEl) {
+      statusEl.textContent = lockedBy
+        ? `Edit lock held by ${lockedBy} — saves will create a copy`
+        : 'Edit lock expired — saves will create a copy'
+    }
+  }
+
+  function startHeartbeat(heartbeatSeconds = 180) {
+    clearHeartbeat()
+    if (!activeFileId || !lockToken || effectiveReadOnly) return
+    const intervalMs = Math.max(15000, Number(heartbeatSeconds || 180) * 1000)
+    lockHeartbeatTimer = window.setInterval(async () => {
+      if (!activeFileId || !lockToken || effectiveReadOnly) {
+        clearHeartbeat()
+        return
+      }
+      try {
+        const res = await axios.post(
+          generateUrl('/apps/opencadstudio/lock/{fileId}/heartbeat', { fileId: activeFileId }),
+          { token: lockToken }
+        )
+        if (!res.data?.ok) {
+          await handleLostHeartbeat(409, res.data)
+          return
+        }
+        consecutiveHeartbeatFailures = 0
+        const expiresAtSec = Number(res.data.expiresAt || 0)
+        if (expiresAtSec > 0) {
+          lockExpiresAtMs = expiresAtSec * 1000
+        }
+      } catch (err) {
+        const status = err?.response?.status
+        if (status === 409 || status === 423 || status === 401 || status === 403 || status === 404) {
+          await handleLostHeartbeat(status, err.response?.data)
+          return
+        }
+        consecutiveHeartbeatFailures += 1
+        if (
+          consecutiveHeartbeatFailures >= 3 ||
+          (lockExpiresAtMs > 0 && Date.now() + 60000 >= lockExpiresAtMs)
+        ) {
+          await handleLostHeartbeat(409, null)
+        }
+      }
+    }, intervalMs)
+  }
+
+  async function acquireInitialLock() {
+    if (effectiveReadOnly || !activeFileId) {
+      lockReady = true
+      refreshModeUi()
+      tryPushDrawing()
+      return
+    }
+    try {
+      const res = await axios.post(
+        generateUrl('/apps/opencadstudio/lock/{fileId}/acquire', { fileId: activeFileId }),
+        { tabId }
+      )
+      if (res.data?.acquired && res.data?.token) {
+        recordAcquiredLock(res.data)
+        canTakeOverLock = false
+        startHeartbeat(res.data.heartbeatSeconds)
+      } else {
+        effectiveReadOnly = true
+        lockedBy = formatContentionLabel(res.data)
+        canTakeOverLock = Boolean(canWrite && !viewOnly && res.data?.sameUserOtherTab)
+      }
+    } catch (err) {
+      const status = err?.response?.status
+      if (status === 423) {
+        effectiveReadOnly = true
+        lockedBy = formatContentionLabel(err.response?.data)
+        canTakeOverLock = Boolean(canWrite && !viewOnly && err.response?.data?.sameUserOtherTab)
+      } else if (status === 403 || status === 404) {
+        effectiveReadOnly = true
+        canTakeOverLock = false
+      } else {
+        effectiveReadOnly = true
+        canTakeOverLock = false
+        if (statusEl) {
+          statusEl.textContent = 'Could not acquire edit lock — opened read-only'
+        }
+      }
+    } finally {
+      lockReady = true
+      refreshModeUi()
+      tryPushDrawing()
+    }
+  }
+
+  async function takeOverLock() {
+    if (!canTakeOverLock || !activeFileId || takeOverInFlight) return
+    takeOverInFlight = true
+    refreshModeUi()
+    if (statusEl) statusEl.textContent = 'Taking over edit lock…'
+    try {
+      const res = await axios.post(
+        generateUrl('/apps/opencadstudio/lock/{fileId}/acquire', { fileId: activeFileId }),
+        { tabId, force: true }
+      )
+      if (res.data?.acquired && res.data?.token) {
+        recordAcquiredLock(res.data)
+        canTakeOverLock = false
+        lockedBy = ''
+        lockLost = false
+        effectiveReadOnly = false
+        loaded = false
+        isDirty = false
+        lockReady = true
+        startHeartbeat(res.data.heartbeatSeconds)
+        refreshModeUi()
+        await fetchDrawing()
+        return
+      }
+      lockedBy = formatContentionLabel(res.data)
+      canTakeOverLock = Boolean(canWrite && !viewOnly && res.data?.sameUserOtherTab)
+      if (statusEl) {
+        statusEl.textContent = lockedBy ? `Still locked by ${lockedBy}` : 'Could not take over edit lock'
+      }
+    } catch (err) {
+      const status = err?.response?.status
+      if (status === 423) {
+        lockedBy = formatContentionLabel(err.response?.data)
+        canTakeOverLock = Boolean(canWrite && !viewOnly && err.response?.data?.sameUserOtherTab)
+        if (statusEl) statusEl.textContent = `Edit lock held by ${lockedBy}`
+      } else if (status === 403 || status === 404) {
+        canTakeOverLock = false
+        if (statusEl) {
+          statusEl.textContent =
+            status === 404
+              ? 'Drawing not found on server'
+              : 'You do not have permission to edit this drawing'
+        }
+      } else if (statusEl) {
+        statusEl.textContent = 'Network error while taking over edit lock'
+      }
+    } finally {
+      takeOverInFlight = false
+      refreshModeUi()
+    }
+  }
+
+  async function handlePageShow(event) {
+    if (!event?.persisted && !pageHidden) return
+    pageHidden = false
+    if (effectiveReadOnly || lockLost || lockReacquireInFlight || !activeFileId || lockToken) {
+      return
+    }
+    lockReacquireInFlight = true
+    refreshModeUi()
+    if (statusEl) statusEl.textContent = 'Reconnecting edit lock…'
+    try {
+      await handleLostHeartbeat(409, null)
+      if (!lockLost && loaded && statusEl) {
+        statusEl.textContent = 'Ready'
+      }
+    } finally {
+      lockReacquireInFlight = false
+      refreshModeUi()
+    }
+  }
+
+  async function acquireAdoptedLock(newFileId) {
+    if (effectiveReadOnly || !newFileId) return
+    try {
+      const res = await axios.post(
+        generateUrl('/apps/opencadstudio/lock/{fileId}/acquire', { fileId: newFileId }),
+        { tabId }
+      )
+      if (res.data?.acquired && res.data?.token) {
+        recordAcquiredLock(res.data)
+        lockLost = false
+        startHeartbeat(res.data.heartbeatSeconds)
+      } else {
+        lockLost = true
+        lockedBy = formatContentionLabel(res.data)
+      }
+    } catch {
+      lockLost = true
+    } finally {
+      refreshModeUi()
+    }
+  }
+
   function tryPushDrawing() {
     if (!frameReady || !pendingOpenBuffer) return
+    if (!lockReady) {
+      if (statusEl) statusEl.textContent = 'Acquiring edit lock…'
+      return
+    }
     const buf = pendingOpenBuffer
     pendingOpenBuffer = null
     if (statusEl) statusEl.textContent = 'Parsing drawing…'
     armOpenWatchdog()
     postToFrame(
       'ocs:open',
-      { name: fileName, buffer: buf, readOnly: effectiveReadOnly },
+      { name: activeFileName, buffer: buf, readOnly: effectiveReadOnly },
       [buf]
     )
   }
 
   async function fetchDrawing() {
     try {
-      const url = `${davBase}/${encodeDavPath(relativePath)}`
+      const url = `${davBase}/${encodeDavPath(activeRelativePath)}`
       const res = await axios.get(url, {
         responseType: 'arraybuffer',
         onDownloadProgress: (evt) => {
@@ -227,7 +653,14 @@ document.addEventListener('DOMContentLoaded', () => {
           }
         },
       })
-      currentEtag = res.headers.etag || (await fetchPropfindEtag(url)) || null
+      let etag = res.headers?.etag || null
+      if (!etag || !activeFileId) {
+        const meta = await fetchPropfindMeta(url)
+        if (!etag) etag = meta.etag
+        if (!activeFileId && meta.fileId) activeFileId = meta.fileId
+      }
+      currentEtag = etag || null
+      currentSize = res.data instanceof ArrayBuffer ? res.data.byteLength : null
       pendingOpenBuffer = res.data
       if (statusEl && !frameReady) {
         statusEl.textContent = 'Initializing CAD engine…'
@@ -235,6 +668,11 @@ document.addEventListener('DOMContentLoaded', () => {
       tryPushDrawing()
     } catch (err) {
       clearReadyWatchdog()
+      if (activeFileId && lockToken) {
+        const token = lockToken
+        clearActiveLockState()
+        releaseLockById(activeFileId, token)
+      }
       const status = err?.response?.status
       if (status === 404) {
         showHostError({
@@ -264,13 +702,21 @@ document.addEventListener('DOMContentLoaded', () => {
       const copyPath = buildCopyPath(basePath, attempt)
       const copyUrl = `${davBase}/${encodeDavPath(copyPath)}`
       try {
-        await axios.put(copyUrl, buffer, {
+        const res = await axios.put(copyUrl, buffer, {
           headers: {
             'Content-Type': 'application/octet-stream',
             'If-None-Match': '*',
           },
         })
-        return copyPath
+        let etag = res.headers?.etag || null
+        const meta = await fetchPropfindMeta(copyUrl)
+        if (!etag) etag = meta.etag
+        return {
+          copyPath,
+          etag,
+          fileId: meta.fileId,
+          size: meta.size ?? buffer.byteLength,
+        }
       } catch (err) {
         if (err?.response?.status === 412 && attempt < 10) {
           continue
@@ -281,55 +727,216 @@ document.addEventListener('DOMContentLoaded', () => {
     throw new Error('Could not find an unused copy filename')
   }
 
-  async function saveDrawing(buffer, saveId) {
+  async function adoptCopyTarget({ copyPath, etag, fileId, size }) {
+    const oldFileId = activeFileId
+    const oldToken = lockToken
+    const nextName = copyPath.split('/').pop() || copyPath
+
+    activeRelativePath = copyPath
+    activeFileName = nextName
+    currentEtag = etag || null
+    currentSize = Number.isFinite(size) ? size : null
+    editingOriginalDwg = false
+    lockLost = false
+    lockedBy = ''
+    if (saveCopyCheck) saveCopyCheck.checked = false
+
+    try {
+      document.title = `${activeFileName} — Open CAD Studio`
+    } catch {
+      // ignore
+    }
+
+    if (fileId && Number.isFinite(fileId)) {
+      activeFileId = fileId
+      try {
+        const nextUrl = generateUrl('/apps/opencadstudio/edit/{fileId}', { fileId })
+        window.history.replaceState(null, '', nextUrl)
+      } catch {
+        // non-fatal
+      }
+    } else {
+      activeFileId = null
+    }
+
+    if (oldFileId && oldToken && oldFileId !== activeFileId) {
+      clearActiveLockState()
+      await releaseLockById(oldFileId, oldToken)
+    }
+
+    refreshModeUi()
+    if (activeFileId && !effectiveReadOnly && activeFileId !== oldFileId) {
+      await acquireAdoptedLock(activeFileId)
+    }
+  }
+
+  function promptConflictResolution({ status }) {
+    if (!conflictModal || !conflictSaveCopyBtn || !conflictCancelBtn) {
+      return Promise.resolve(false)
+    }
+    if (conflictTitleEl) {
+      conflictTitleEl.textContent =
+        status === 423 ? 'File locked on server' : 'File modified on server'
+    }
+    if (conflictMessageEl) {
+      conflictMessageEl.textContent =
+        status === 423
+          ? 'This drawing is currently locked on the server. Save your edits as a separate copy so nothing is overwritten.'
+          : 'This drawing changed in Nextcloud since you opened it. Save your edits as a separate copy so nothing is overwritten.'
+    }
+    conflictModal.hidden = false
+    conflictSaveCopyBtn.focus()
+
+    return new Promise((resolve) => {
+      const cleanup = (result) => {
+        conflictModal.hidden = true
+        conflictSaveCopyBtn.removeEventListener('click', onCopy)
+        conflictCancelBtn.removeEventListener('click', onCancel)
+        window.removeEventListener('keydown', onKeyDown)
+        resolve(result)
+      }
+      const onCopy = () => cleanup(true)
+      const onCancel = () => cleanup(false)
+      const onKeyDown = (e) => {
+        if (e.key === 'Escape') {
+          e.preventDefault()
+          cleanup(false)
+        }
+      }
+      conflictSaveCopyBtn.addEventListener('click', onCopy)
+      conflictCancelBtn.addEventListener('click', onCancel)
+      window.addEventListener('keydown', onKeyDown)
+    })
+  }
+
+  function finishSaveIds(saveIds, ok, payload) {
+    for (const saveId of saveIds) {
+      postToFrame('ocs:saved', { ok, saveId, ...payload })
+    }
+  }
+
+  async function executeSerializedSave(buffer, saveIds) {
     if (effectiveReadOnly) {
-      postToFrame('ocs:saved', { ok: false, saveId, error: 'Read-only session' })
+      finishSaveIds(saveIds, false, { error: 'Read-only session' })
       return
     }
-    const saveAsCopy = saveCopyCheck ? saveCopyCheck.checked : isDwg
+    if (lockExpiresAtMs > 0 && Date.now() >= lockExpiresAtMs && lockToken) {
+      await handleLostHeartbeat(409, null)
+    }
+    const missingLock = !activeFileId || !lockToken
+    const forceCopy =
+      Boolean(saveCopyCheck?.checked) || editingOriginalDwg || lockLost || missingLock || !currentEtag
+    const wasMissingEtag =
+      !saveCopyCheck?.checked && !editingOriginalDwg && !lockLost && !missingLock && !currentEtag
     if (statusEl) statusEl.textContent = 'Saving…'
 
     try {
-      if (saveAsCopy || !currentEtag) {
-        const copyPath = await putCopySafely(relativePath, buffer)
+      if (forceCopy) {
+        const adopted = await putCopySafely(activeRelativePath, buffer)
+        await adoptCopyTarget(adopted)
         if (statusEl) {
-          statusEl.textContent = !saveAsCopy && !currentEtag
-            ? `Saved as copy (missing ETag): ${copyPath}`
-            : `Saved copy: ${copyPath}`
+          statusEl.textContent = wasMissingEtag
+            ? `Saved as copy (missing ETag): ${adopted.copyPath}`
+            : `Saved copy: ${adopted.copyPath}`
         }
-        postToFrame('ocs:saved', { ok: true, saveId, name: copyPath })
+        finishSaveIds(saveIds, true, { name: adopted.copyPath })
         return
       }
 
-      const url = `${davBase}/${encodeDavPath(relativePath)}`
+      const url = `${davBase}/${encodeDavPath(activeRelativePath)}`
       const headers = {
         'Content-Type': 'application/octet-stream',
         'If-Match': currentEtag,
       }
       try {
+        if (currentSize !== null) {
+          const preMeta = await fetchPropfindMeta(url)
+          if (preMeta.size !== null && preMeta.size !== currentSize) {
+            const sizeConflictErr = new Error('File size changed on server')
+            sizeConflictErr.response = { status: 412 }
+            throw sizeConflictErr
+          }
+        }
         const res = await axios.put(url, buffer, { headers })
-        if (res.headers.etag) {
+        if (res.headers?.etag) {
           currentEtag = res.headers.etag
         } else {
-          currentEtag = await fetchPropfindEtag(url)
+          const meta = await fetchPropfindMeta(url)
+          currentEtag = meta.etag
         }
+        currentSize = buffer.byteLength
         if (statusEl) statusEl.textContent = 'Saved'
-        postToFrame('ocs:saved', { ok: true, saveId, name: relativePath })
+        finishSaveIds(saveIds, true, { name: activeRelativePath })
       } catch (err) {
-        if (err?.response?.status === 412) {
-          const copyPath = await putCopySafely(relativePath, buffer)
-          if (statusEl) statusEl.textContent = `Conflict detected — saved safely as copy: ${copyPath}`
-          postToFrame('ocs:saved', { ok: true, saveId, name: copyPath })
+        const httpStatus = err?.response?.status
+        if (httpStatus === 412 || httpStatus === 423) {
+          const shouldCopy = await promptConflictResolution({ status: httpStatus })
+          if (!shouldCopy) {
+            isDirty = true
+            if (statusEl) statusEl.textContent = 'Save canceled — conflict unresolved'
+            finishSaveIds(saveIds, false, { error: 'Save canceled by user' })
+            return
+          }
+          const adopted = await putCopySafely(activeRelativePath, buffer)
+          await adoptCopyTarget(adopted)
+          if (statusEl) {
+            statusEl.textContent = `Conflict resolved — saved as copy: ${adopted.copyPath}`
+          }
+          finishSaveIds(saveIds, true, { name: adopted.copyPath })
           return
         }
         throw err
       }
     } catch (err) {
       isDirty = true
-      const message = err?.message || 'Save failed'
+      const message = err?.response?.status
+        ? `HTTP ${err.response.status}: ${err?.message || 'Save failed'}`
+        : err?.message || 'Save failed'
       if (statusEl) statusEl.textContent = `Save failed: ${message}`
-      postToFrame('ocs:saved', { ok: false, saveId, error: message })
+      finishSaveIds(saveIds, false, { error: message })
     }
+  }
+
+  async function drainSaveQueue() {
+    if (saveQueueRunning) return
+    saveQueueRunning = true
+    refreshModeUi()
+    try {
+      while (pendingSaveBatch) {
+        const batch = pendingSaveBatch
+        pendingSaveBatch = null
+        await executeSerializedSave(batch.buffer, batch.saveIds)
+      }
+    } finally {
+      saveQueueRunning = false
+      refreshModeUi()
+      if (saveRequestPending && !effectiveReadOnly && loaded && !requestSaveInFlight) {
+        saveRequestPending = false
+        requestSaveFromFrame()
+      }
+    }
+  }
+
+  function requestSaveFromFrame() {
+    if (effectiveReadOnly || !loaded) return
+    if (saveQueueRunning || requestSaveInFlight) {
+      saveRequestPending = true
+      return
+    }
+    requestSaveInFlight = true
+    if (statusEl) statusEl.textContent = 'Preparing save…'
+    // Never pass explicit `format`: upstream patch uses format:None guard for web_save_in_flight.
+    postToFrame('ocs:request-save')
+  }
+
+  function enqueueSavePayload(buffer, saveId) {
+    if (pendingSaveBatch) {
+      pendingSaveBatch.buffer = buffer
+      pendingSaveBatch.saveIds.push(saveId)
+    } else {
+      pendingSaveBatch = { buffer, saveIds: [saveId] }
+    }
+    drainSaveQueue()
   }
 
   window.addEventListener('message', (event) => {
@@ -358,10 +965,19 @@ document.addEventListener('DOMContentLoaded', () => {
         tryPushDrawing()
         break
       case 'ocs:loaded':
+        loaded = true
         clearOpenWatchdog()
         clearHostError()
-        if (statusEl) statusEl.textContent = effectiveReadOnly ? 'View-only' : 'Ready'
-        if (saveBtn) saveBtn.disabled = effectiveReadOnly
+        refreshModeUi()
+        if (statusEl) {
+          if (effectiveReadOnly) {
+            statusEl.textContent = lockedBy ? `View-only — locked by ${lockedBy}` : 'View-only'
+          } else if (lockLost) {
+            statusEl.textContent = 'Edit lock lost — saves will create a copy'
+          } else {
+            statusEl.textContent = 'Ready'
+          }
+        }
         break
       case 'ocs:dirty':
         if (effectiveReadOnly) {
@@ -373,6 +989,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         break
       case 'ocs:save': {
+        requestSaveInFlight = false
         if (effectiveReadOnly) {
           postToFrame('ocs:saved', { ok: false, saveId: data.saveId, error: 'Read-only session' })
           break
@@ -387,12 +1004,17 @@ document.addEventListener('DOMContentLoaded', () => {
           postToFrame('ocs:saved', { ok: false, saveId: data.saveId, error: msg })
           break
         }
-        saveDrawing(data.buffer, data.saveId)
+        enqueueSavePayload(data.buffer, data.saveId)
         break
       }
       case 'ocs:error': {
         const code = data.code || 'editor_error'
         const msg = data.message || 'An error occurred inside Open CAD Studio.'
+        if (code === 'save_failed') {
+          requestSaveInFlight = false
+          saveRequestPending = false
+          refreshModeUi()
+        }
         if (code === 'read_only') {
           if (statusEl) statusEl.textContent = 'View-only (saving disabled)'
           break
@@ -402,25 +1024,38 @@ document.addEventListener('DOMContentLoaded', () => {
         const title = ERROR_TITLES[code] || 'Editor error'
         const canRetry =
           code === 'wasm_init_failed' || code === 'gpu_init_failed' || code === 'open_failed'
-        const canDismiss = code === 'open_failed' || !(code in ERROR_TITLES)
+        const canDismiss =
+          code === 'open_failed' || code === 'save_failed' || !(code in ERROR_TITLES)
         showHostError({ title, message: msg, code, canRetry, canDismiss })
         break
       }
     }
   })
 
+  if (takeOverBtn) {
+    takeOverBtn.addEventListener('click', () => {
+      takeOverLock()
+    })
+  }
+
   if (saveBtn) {
     saveBtn.addEventListener('click', () => {
-      if (!effectiveReadOnly) postToFrame('ocs:request-save')
+      requestSaveFromFrame()
     })
   }
 
   window.addEventListener('beforeunload', (e) => {
-    if (!effectiveReadOnly && isDirty) {
+    if (!effectiveReadOnly && (isDirty || saveQueueRunning || requestSaveInFlight)) {
       e.preventDefault()
       e.returnValue = ''
     }
   })
 
+  window.addEventListener('pagehide', releaseLockKeepalive)
+  window.addEventListener('pageshow', (event) => {
+    handlePageShow(event)
+  })
+
+  acquireInitialLock()
   fetchDrawing()
 })

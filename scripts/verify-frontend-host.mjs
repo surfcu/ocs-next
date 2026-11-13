@@ -1,0 +1,1176 @@
+#!/usr/bin/env node
+/**
+ * Live Nextcloud 31 + compiled frontend host integration suite.
+ * Executes production `js/frame-boot.js` and `js/editor-host.js` bundles inside a
+ * Node `vm` DOM shim backed by real HTTP requests, Nextcloud cookies/CSRF tokens,
+ * WebDAV ETag/PROPFIND/PUT/DELETE, TTL LockController APIs, and `ocs_web_worker.js`.
+ */
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import { readFile } from 'node:fs/promises'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import vm from 'node:vm'
+
+const ROOT_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+const BASE_URL = (process.env.OCS_NC_URL || 'http://127.0.0.1:8088').replace(/\/$/, '')
+const NC_USER = process.env.OCS_NC_USER || 'admin'
+const NC_PASS = process.env.OCS_NC_PASS || 'adminpass123!'
+const EDITOR2_USER = process.env.OCS_EDITOR2_USER || 'editor2'
+const EDITOR2_PASS = process.env.OCS_EDITOR2_PASS || 'editorpass123!'
+
+function pass(msg) {
+  console.log(`PASS: ${msg}`)
+}
+
+function sha256Hex(buf) {
+  return createHash('sha256').update(buf).digest('hex')
+}
+
+function unescapeHtml(str) {
+  return String(str)
+    .replace(/&quot;/g, '"')
+    .replace(/&#0?39;|&apos;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&')
+}
+
+class NcHttpClient {
+  constructor(baseUrl) {
+    this.baseUrl = baseUrl
+    this.cookies = new Map()
+    this.requestToken = null
+  }
+
+  _updateCookies(res) {
+    const setCookies =
+      typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : []
+    for (const raw of setCookies) {
+      const pair = raw.split(';', 1)[0]
+      const eq = pair.indexOf('=')
+      if (eq > 0) {
+        const name = pair.slice(0, eq).trim()
+        const val = pair.slice(eq + 1).trim()
+        if (!val || val === 'deleted' || raw.toLowerCase().includes('max-age=0')) {
+          this.cookies.delete(name)
+        } else {
+          this.cookies.set(name, val)
+        }
+      }
+    }
+  }
+
+  _cookieHeader() {
+    return Array.from(this.cookies.entries())
+      .map(([k, v]) => `${k}=${v}`)
+      .join('; ')
+  }
+
+  async fetch(input, init = {}) {
+    let urlStr
+    let reqMethod = init.method
+    let mergedHeaders = new Headers(init.headers || {})
+    let body = init.body
+
+    if (input instanceof Request) {
+      urlStr = input.url
+      if (!reqMethod) reqMethod = input.method
+      if (!init.headers) {
+        mergedHeaders = new Headers(input.headers)
+      }
+      if (body === undefined && input.body !== null) {
+        body = await input.arrayBuffer()
+      }
+    } else {
+      urlStr = String(input)
+    }
+
+    const fullUrl = new URL(urlStr, this.baseUrl).toString()
+    const cookieHdr = this._cookieHeader()
+    if (cookieHdr) {
+      mergedHeaders.set('Cookie', cookieHdr)
+    }
+
+    const res = await globalThis.fetch(fullUrl, {
+      ...init,
+      method: reqMethod || 'GET',
+      headers: mergedHeaders,
+      body,
+      redirect: init.redirect || 'manual',
+    })
+    this._updateCookies(res)
+
+    if (
+      (init.redirect === undefined || init.redirect === 'follow') &&
+      res.status >= 300 &&
+      res.status < 400
+    ) {
+      const loc = res.headers.get('location')
+      if (loc) {
+        return this.fetch(loc, { ...init, method: 'GET', body: undefined })
+      }
+    }
+    return res
+  }
+
+  async login(user, password) {
+    const loginRes = await this.fetch('/login')
+    const loginHtml = await loginRes.text()
+    const tokenMatch =
+      loginHtml.match(/data-requesttoken="([^"]+)"/) ||
+      loginHtml.match(/name="requesttoken"\s+value="([^"]+)"/)
+    assert(tokenMatch, `Could not find login requesttoken for ${user}`)
+    const token = unescapeHtml(tokenMatch[1])
+
+    const form = new URLSearchParams({
+      user,
+      password,
+      requesttoken: token,
+      timezone: 'UTC',
+      timezone_offset: '0',
+    })
+    const postRes = await this.fetch('/login', {
+      method: 'POST',
+      redirect: 'manual',
+      headers: {
+        Origin: this.baseUrl,
+        Referer: `${this.baseUrl}/login`,
+        requesttoken: token,
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: form.toString(),
+    })
+    assert(
+      postRes.status === 302 || postRes.status === 303 || postRes.status === 200,
+      `Login failed for ${user}: HTTP ${postRes.status}`
+    )
+    await postRes.arrayBuffer()
+
+    const homeRes = await this.fetch('/index.php/apps/files/')
+    const homeHtml = await homeRes.text()
+    const postTokenMatch = homeHtml.match(/data-requesttoken="([^"]+)"/)
+    if (postTokenMatch) {
+      this.requestToken = unescapeHtml(postTokenMatch[1])
+    }
+  }
+
+  davFetch(urlOrPath, init = {}) {
+    const headers = new Headers(init.headers || {})
+    if (this.requestToken && !headers.has('requesttoken')) {
+      headers.set('requesttoken', this.requestToken)
+    }
+    return this.fetch(urlOrPath, { ...init, headers })
+  }
+
+  async getEditorSsr(fileId) {
+    const path = `/index.php/apps/opencadstudio/edit/${fileId}`
+    const res = await this.fetch(path)
+    assert.equal(res.status, 200, `GET ${path} returned HTTP ${res.status}`)
+    const html = await res.text()
+    const rtMatch = html.match(/data-requesttoken="([^"]+)"/)
+    assert(rtMatch, `Missing data-requesttoken in ${path}`)
+
+    const attrs = {}
+    const rootMatch = html.match(/<div id="ocs-host-root"([\s\S]*?)>/)
+    assert(rootMatch, `Missing #ocs-host-root in ${path}`)
+    for (const m of rootMatch[1].matchAll(/data-([a-z-]+)="([^"]*)"/g)) {
+      const camel = m[1].replace(/-([a-z])/g, (_, ch) => ch.toUpperCase())
+      attrs[camel] = unescapeHtml(m[2])
+    }
+    const token = unescapeHtml(rtMatch[1])
+    this.requestToken = token
+    return { requestToken: token, dataset: attrs, path }
+  }
+
+  async propfindFileId(davRelativePath) {
+    const davPath = `/remote.php/dav/files/${encodeURIComponent(NC_USER)}/${davRelativePath
+      .split('/')
+      .map((s) => encodeURIComponent(s))
+      .join('/')}`
+    const res = await this.davFetch(davPath, {
+      method: 'PROPFIND',
+      headers: {
+        Depth: '0',
+        'Content-Type': 'application/xml; charset=utf-8',
+      },
+      body: '<?xml version="1.0"?><d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns"><d:prop><d:getetag/><oc:fileid/></d:prop></d:propfind>',
+    })
+    assert(res.status === 200 || res.status === 207, `PROPFIND ${davPath} -> HTTP ${res.status}`)
+    const xml = await res.text()
+    const idMatch = xml.match(/<(?:[a-zA-Z0-9_-]+:)?fileid[^>]*>([0-9]+)</)
+    const etagMatch = xml.match(/<(?:[a-zA-Z0-9_-]+:)?getetag[^>]*>([^<]+)</)
+    assert(idMatch, `Missing fileid in PROPFIND ${davPath}`)
+    return {
+      fileId: Number(idMatch[1]),
+      etag: etagMatch ? unescapeHtml(etagMatch[1].trim()) : null,
+      davPath,
+    }
+  }
+}
+
+function makeClassList(initial = []) {
+  const set = new Set(initial)
+  return {
+    add: (...names) => names.forEach((n) => set.add(n)),
+    remove: (...names) => names.forEach((n) => set.delete(n)),
+    contains: (name) => set.has(name),
+    toArray: () => Array.from(set),
+  }
+}
+
+function makeElement(id, initial = {}) {
+  const listeners = new Map()
+  return {
+    id,
+    hidden: false,
+    disabled: false,
+    checked: false,
+    textContent: '',
+    title: '',
+    dataset: {},
+    classList: makeClassList(),
+    focusCalled: 0,
+    focus() {
+      this.focusCalled += 1
+    },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set())
+      listeners.get(type).add(fn)
+    },
+    removeEventListener(type, fn) {
+      listeners.get(type)?.delete(fn)
+    },
+    async click() {
+      for (const fn of Array.from(listeners.get('click') || [])) {
+        await fn({ type: 'click', target: this, preventDefault() {} })
+      }
+    },
+    ...initial,
+  }
+}
+
+async function waitFor(predicate, label, timeoutMs = 10000) {
+  const start = Date.now()
+  while (Date.now() - start < timeoutMs) {
+    const val = predicate()
+    if (val) return val
+    await new Promise((r) => setTimeout(r, 20))
+  }
+  const resolvedLabel = typeof label === 'function' ? label() : label
+  throw new Error(`Timed out waiting for: ${resolvedLabel}`)
+}
+
+async function runTestAFrameBootWorkerUrl() {
+  const frameBootCode = await readFile(resolve(ROOT_DIR, 'js/frame-boot.js'), 'utf8')
+  const manifest = JSON.parse(
+    await readFile(resolve(ROOT_DIR, 'public/wasm/asset-manifest.json'), 'utf8')
+  )
+  const spawnedWorkerUrls = []
+  const fetchUrls = []
+
+  const bodyEl = makeElement('ocs-frame-body', {
+    dataset: {
+      bundleMissing: '0',
+      wasmBase: '/custom_apps/opencadstudio/public/wasm/',
+      wasmJs: `/custom_apps/opencadstudio/public/wasm/${manifest.js}`,
+      wasmBg: `/custom_apps/opencadstudio/public/wasm/${manifest.wasm}`,
+      workerVer: manifest.workerVersion,
+      metaUrlTemplate: '/index.php/apps/opencadstudio/meta/__OCS_META__',
+    },
+  })
+  const loadingEl = makeElement('loading')
+  const loadingSubEl = makeElement('loading-sub')
+
+  class FakeWorker {
+    constructor(url) {
+      spawnedWorkerUrls.push(String(url))
+    }
+  }
+
+  const fakeWin = {
+    location: {
+      origin: BASE_URL,
+      href: `${BASE_URL}/index.php/apps/opencadstudio/frame?embed=1`,
+      search: '?embed=1',
+    },
+    parent: null,
+    Worker: FakeWorker,
+    fetch: async (input) => {
+      fetchUrls.push(String(input))
+      return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } })
+    },
+    addEventListener() {},
+    dispatchEvent() {},
+  }
+  fakeWin.parent = fakeWin
+
+  const fakeDoc = {
+    body: bodyEl,
+    documentElement: { lang: 'en', dir: 'ltr' },
+    title: 'Open CAD Studio',
+    getElementById: (id) =>
+      id === 'ocs-frame-body'
+        ? bodyEl
+        : id === 'loading'
+          ? loadingEl
+          : id === 'loading-sub'
+            ? loadingSubEl
+            : null,
+    querySelector: () => null,
+    createElement: (tag) =>
+      tag === 'canvas'
+        ? {
+            getContext: (kind) =>
+              kind === 'webgl2'
+                ? { getExtension: () => ({ loseContext() {} }) }
+                : null,
+          }
+        : makeElement(tag),
+  }
+
+  const ctx = vm.createContext({
+    window: fakeWin,
+    document: fakeDoc,
+    navigator: { languages: ['en-US'], language: 'en-US' },
+    localStorage: { getItem: () => null },
+    MutationObserver: class {
+      observe() {}
+    },
+    WebAssembly,
+    URL,
+    URLSearchParams,
+    Response,
+    Headers,
+    ReadableStream,
+    CustomEvent: class CustomEvent {
+      constructor(type, init = {}) {
+        this.type = type
+        this.detail = init.detail
+      }
+    },
+    performance,
+    console,
+    setTimeout,
+    clearTimeout,
+  })
+  const script = new vm.Script(frameBootCode, {
+    filename: 'js/frame-boot.js',
+    importModuleDynamically: async () => ({
+      default: async () => ({}),
+    }),
+  })
+  script.runInContext(ctx)
+  await waitFor(() => fakeWin.Worker !== FakeWorker, 'frame-boot Worker shim install')
+
+  new fakeWin.Worker('./ocs-parse-worker.js')
+  assert.equal(
+    spawnedWorkerUrls[0],
+    `${BASE_URL}/custom_apps/opencadstudio/public/wasm/ocs-parse-worker.js?b=${manifest.workerVersion}`
+  )
+  assert(
+    fetchUrls.includes('/index.php/apps/opencadstudio/meta/locale-labels.json'),
+    `Expected meta URL rewrite in fetchUrls, got: ${fetchUrls.join(', ')}`
+  )
+  pass(`Test A: js/frame-boot.js rewrites ocs-parse-worker.js with ?b=${manifest.workerVersion} and rewrites meta JSON`)
+}
+
+async function runTestBNewDxfAndWasmWorker(adminClient, adminToken) {
+  const res = await adminClient.fetch('/index.php/apps/opencadstudio/new', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      requesttoken: adminToken,
+    },
+    body: JSON.stringify({ dir: '/CAD' }),
+  })
+  assert.equal(res.status, 201, `POST /new expected 201, got ${res.status}`)
+  const payload = await res.json()
+  assert.equal(payload.fileName, 'Untitled.dxf')
+  const davPath = `/remote.php/dav/files/${encodeURIComponent(NC_USER)}/${payload.relativePath
+    .split('/')
+    .map((s) => encodeURIComponent(s))
+    .join('/')}`
+
+  try {
+    const dl = await adminClient.davFetch(davPath)
+    assert.equal(dl.status, 200)
+    const dxfBytes = new Uint8Array(await dl.arrayBuffer())
+
+    const workerMod = await import(
+      pathToFileURL(resolve(ROOT_DIR, 'public/wasm/worker_pkg/ocs_web_worker.js')).href
+    )
+    const workerWasm = await readFile(resolve(ROOT_DIR, 'public/wasm/worker_pkg/ocs_web_worker_bg.wasm'))
+    await workerMod.default(workerWasm)
+
+    const stages = []
+    const encoded = workerMod.parse_document(payload.fileName, dxfBytes, false, '', (st) =>
+      stages.push(st)
+    )
+    const prefixHex = Buffer.from(encoded.slice(0, 16)).toString('hex')
+    assert(stages.includes('serialize document'), `Unexpected worker stages: ${stages.join(', ')}`)
+    assert.equal(prefixHex, '05000000000008000000000100000000', `Unexpected bincode prefix: ${prefixHex}`)
+    pass(`Test B: Created CAD/${payload.fileName} (${dxfBytes.byteLength} B) parsed cleanly by ocs_web_worker.js`)
+  } finally {
+    await adminClient.davFetch(davPath, { method: 'DELETE' }).catch(() => {})
+  }
+}
+
+async function mountEditorHost({ client, ssr, editorHostCode, sessionStorageMap }) {
+  const docListeners = new Map()
+  const winListeners = new Map()
+  const intervals = new Set()
+  const timeouts = new Set()
+  const outboundMessages = []
+  const keepaliveRequests = []
+
+  let currentHref = `${BASE_URL}${ssr.path}`
+  let currentPathname = ssr.path
+
+  const mockFrameWindow = {
+    postMessage(msg) {
+      const cloned = { ...msg }
+      if (msg && msg.buffer && typeof msg.buffer.byteLength === 'number') {
+        cloned.buffer = new Uint8Array(msg.buffer).slice().buffer
+      }
+      outboundMessages.push(cloned)
+    },
+  }
+
+  const els = {
+    'ocs-host-root': makeElement('ocs-host-root', { dataset: { ...ssr.dataset } }),
+    'ocs-filename': makeElement('ocs-filename', {
+      textContent: ssr.dataset.fileName || '',
+      title: ssr.dataset.fileName || '',
+    }),
+    'ocs-mode-badge': makeElement('ocs-mode-badge', {
+      textContent: 'View-only',
+      classList: makeClassList(['ocs-mode-badge']),
+    }),
+    'ocs-status': makeElement('ocs-status', { textContent: 'Loading drawing…' }),
+    'ocs-takeover-btn': makeElement('ocs-takeover-btn', { hidden: true, disabled: true }),
+    'ocs-save-copy-wrap': makeElement('ocs-save-copy-wrap', { hidden: true }),
+    'ocs-save-as-copy': makeElement('ocs-save-as-copy', { checked: false, disabled: false }),
+    'ocs-save-copy-label': makeElement('ocs-save-copy-label', {
+      textContent: 'Save as copy (recommended for .dwg)',
+    }),
+    'ocs-save-btn': makeElement('ocs-save-btn', { hidden: true, disabled: true }),
+    'ocs-host-error': makeElement('ocs-host-error', { hidden: true }),
+    'ocs-host-error-title': makeElement('ocs-host-error-title'),
+    'ocs-host-error-message': makeElement('ocs-host-error-message'),
+    'ocs-host-error-code': makeElement('ocs-host-error-code', { hidden: true }),
+    'ocs-error-retry-btn': makeElement('ocs-error-retry-btn', { hidden: true }),
+    'ocs-error-dismiss-btn': makeElement('ocs-error-dismiss-btn', { hidden: true }),
+    'ocs-conflict-modal': makeElement('ocs-conflict-modal', { hidden: true }),
+    'ocs-conflict-title': makeElement('ocs-conflict-title'),
+    'ocs-conflict-message': makeElement('ocs-conflict-message'),
+    'ocs-conflict-save-copy-btn': makeElement('ocs-conflict-save-copy-btn'),
+    'ocs-conflict-cancel-btn': makeElement('ocs-conflict-cancel-btn'),
+    'ocs-editor-frame': makeElement('ocs-editor-frame', { contentWindow: mockFrameWindow }),
+  }
+
+  const locationObj = {
+    protocol: 'http:',
+    host: new URL(BASE_URL).host,
+    origin: BASE_URL,
+    get href() {
+      return currentHref
+    },
+    get pathname() {
+      return currentPathname
+    },
+  }
+
+  const fakeHistory = {
+    replaceState(_state, _title, nextUrl) {
+      const parsed = new URL(nextUrl, BASE_URL)
+      currentHref = parsed.toString()
+      currentPathname = parsed.pathname
+    },
+  }
+
+  const localStorageMap = new Map()
+  const makeStorage = (storeMap) => ({
+    getItem: (k) => (storeMap.has(k) ? storeMap.get(k) : null),
+    setItem: (k, v) => storeMap.set(k, String(v)),
+    removeItem: (k) => storeMap.delete(k),
+  })
+  const fakeSessionStorage = makeStorage(sessionStorageMap)
+  const fakeLocalStorage = makeStorage(localStorageMap)
+
+  const wrappedFetch = async (input, init = {}) => {
+    const targetUrl = typeof input === 'string' ? input : input?.url
+    if (init && init.keepalive) {
+      keepaliveRequests.push({ url: String(targetUrl), method: init.method, body: init.body })
+    }
+    return client.fetch(input, init)
+  }
+
+  const fakeWin = {
+    location: locationObj,
+    history: fakeHistory,
+    sessionStorage: fakeSessionStorage,
+    localStorage: fakeLocalStorage,
+    crypto: globalThis.crypto,
+    navigator: { userAgent: 'Mozilla/5.0' },
+    btoa: globalThis.btoa,
+    atob: globalThis.atob,
+    OC: { config: { modRewriteWorking: false }, requestToken: ssr.requestToken },
+    fetch: wrappedFetch,
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set())
+      winListeners.get(type).add(fn)
+    },
+    removeEventListener(type, fn) {
+      winListeners.get(type)?.delete(fn)
+    },
+    setTimeout(fn, ms) {
+      const t = globalThis.setTimeout(fn, ms)
+      timeouts.add(t)
+      return t
+    },
+    clearTimeout(t) {
+      timeouts.delete(t)
+      return globalThis.clearTimeout(t)
+    },
+    setInterval(fn, ms) {
+      const t = globalThis.setInterval(fn, ms)
+      intervals.add(t)
+      return t
+    },
+    clearInterval(t) {
+      intervals.delete(t)
+      return globalThis.clearInterval(t)
+    },
+  }
+
+  const fakeDoc = {
+    head: { dataset: { requesttoken: ssr.requestToken } },
+    title: `${ssr.dataset.fileName} — Open CAD Studio`,
+    getElementById: (id) => els[id] || null,
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, new Set())
+      docListeners.get(type).add(fn)
+    },
+  }
+
+  const ctxObj = {
+    window: fakeWin,
+    document: fakeDoc,
+    location: locationObj,
+    history: fakeHistory,
+    sessionStorage: fakeSessionStorage,
+    localStorage: fakeLocalStorage,
+    crypto: globalThis.crypto,
+    navigator: fakeWin.navigator,
+    btoa: globalThis.btoa,
+    atob: globalThis.atob,
+    fetch: wrappedFetch,
+    Request: class VmRequest extends globalThis.Request {
+      constructor(input, init) {
+        const resolved = typeof input === 'string' ? new URL(input, currentHref).toString() : input
+        super(resolved, init)
+      }
+    },
+    Response: globalThis.Response,
+    Headers: globalThis.Headers,
+    URL,
+    URLSearchParams,
+    TextEncoder,
+    TextDecoder,
+    FormData: globalThis.FormData,
+    Blob: globalThis.Blob,
+    AbortController: globalThis.AbortController,
+    console,
+    setTimeout: fakeWin.setTimeout,
+    clearTimeout: fakeWin.clearTimeout,
+    setInterval: fakeWin.setInterval,
+    clearInterval: fakeWin.clearInterval,
+  }
+  ctxObj.self = fakeWin
+  ctxObj.globalThis = ctxObj
+
+  const ctx = vm.createContext(ctxObj)
+  const VmUint8Array = vm.runInContext('Uint8Array', ctx)
+  vm.runInContext(editorHostCode, ctx, { filename: 'js/editor-host.js' })
+
+  for (const fn of docListeners.get('DOMContentLoaded') || []) {
+    fn({ type: 'DOMContentLoaded' })
+  }
+
+  function dispatchFromFrame(payload) {
+    const normalized = { source: 'opencadstudio-embed', ...payload }
+    if (payload.buffer) {
+      // Ensure `data.buffer instanceof ArrayBuffer` succeeds inside the VM realm.
+      const src = new Uint8Array(payload.buffer)
+      const vmArr = new VmUint8Array(src.length)
+      vmArr.set(src)
+      normalized.buffer = vmArr.buffer
+    }
+    for (const fn of Array.from(winListeners.get('message') || [])) {
+      fn({
+        type: 'message',
+        origin: BASE_URL,
+        source: mockFrameWindow,
+        data: normalized,
+      })
+    }
+  }
+
+  function checkBeforeUnloadBlocked() {
+    let prevented = false
+    const evt = {
+      type: 'beforeunload',
+      returnValue: undefined,
+      preventDefault() {
+        prevented = true
+      },
+    }
+    for (const fn of Array.from(winListeners.get('beforeunload') || [])) {
+      fn(evt)
+    }
+    return prevented || evt.returnValue === ''
+  }
+
+  async function triggerPageHide() {
+    for (const fn of Array.from(winListeners.get('pagehide') || [])) {
+      fn({ type: 'pagehide', persisted: false })
+    }
+    await new Promise((r) => setTimeout(r, 80))
+  }
+
+  async function triggerPageShow(persisted = true) {
+    for (const fn of Array.from(winListeners.get('pageshow') || [])) {
+      fn({ type: 'pageshow', persisted })
+    }
+    await new Promise((r) => setTimeout(r, 80))
+  }
+
+  function destroy() {
+    for (const t of intervals) globalThis.clearInterval(t)
+    for (const t of timeouts) globalThis.clearTimeout(t)
+    intervals.clear()
+    timeouts.clear()
+  }
+
+  return {
+    els,
+    locationObj,
+    outboundMessages,
+    keepaliveRequests,
+    dispatchFromFrame,
+    checkBeforeUnloadBlocked,
+    triggerPageHide,
+    triggerPageShow,
+    destroy,
+  }
+}
+
+async function main() {
+  const editorHostCode = await readFile(resolve(ROOT_DIR, 'js/editor-host.js'), 'utf8')
+  const origDxfBytes = await readFile(resolve(ROOT_DIR, 'tests/fixtures/viewport_associations.dxf'))
+  const origDwgBytes = await readFile(resolve(ROOT_DIR, 'tests/fixtures/page-setups-metric.dwg'))
+
+  const adminClient = new NcHttpClient(BASE_URL)
+  const editor2Client = new NcHttpClient(BASE_URL)
+  await adminClient.login(NC_USER, NC_PASS)
+  await editor2Client.login(EDITOR2_USER, EDITOR2_PASS)
+
+  const dxfMeta = await adminClient.propfindFileId('CAD/viewport_associations.dxf')
+  const dwgMeta = await adminClient.propfindFileId('CAD/page-setups-metric.dwg')
+  const dxfId = dxfMeta.fileId
+  const dwgId = dwgMeta.fileId
+
+  await runTestAFrameBootWorkerUrl()
+
+  const adminInitSsr = await adminClient.getEditorSsr(dxfId)
+  await runTestBNewDxfAndWasmWorker(adminClient, adminInitSsr.requestToken)
+
+  let tab1 = null
+  let tab2 = null
+  let ed2Tab = null
+  let dwgTab = null
+  let gTab = null
+  const createdCopiesToDelete = []
+
+  try {
+    // Restore clean DXF fixture before starting edit workflow
+    const setupPut = await adminClient.davFetch(dxfMeta.davPath, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: origDxfBytes,
+    })
+    assert(setupPut.ok, `Fixture restore PUT failed: HTTP ${setupPut.status}`)
+    await setupPut.arrayBuffer()
+
+    // Test C: Editable DXF boot, isDirty/beforeunload invariant, and serialized double-save
+    const tab1Storage = new Map()
+    const ssrTab1 = await adminClient.getEditorSsr(dxfId)
+    tab1 = await mountEditorHost({
+      client: adminClient,
+      ssr: ssrTab1,
+      editorHostCode,
+      sessionStorageMap: tab1Storage,
+    })
+    tab1.dispatchFromFrame({ type: 'ocs:ready', version: '2026.45' })
+
+    const openMsg1 = await waitFor(
+      () => tab1.outboundMessages.find((m) => m.type === 'ocs:open'),
+      'Tab 1 ocs:open'
+    )
+    assert.equal(openMsg1.readOnly, false, 'Tab 1 expected editable ocs:open')
+    assert.equal(openMsg1.buffer.byteLength, origDxfBytes.byteLength)
+
+    tab1.dispatchFromFrame({ type: 'ocs:loaded', name: openMsg1.name, readOnly: false })
+    assert.equal(tab1.els['ocs-mode-badge'].textContent, 'Editable')
+    assert(tab1.els['ocs-mode-badge'].classList.contains('is-editable'))
+    assert.equal(tab1.els['ocs-status'].textContent, 'Ready')
+    assert.equal(tab1.els['ocs-save-btn'].disabled, false)
+    assert.equal(tab1.els['ocs-save-as-copy'].checked, false)
+    assert.equal(tab1.els['ocs-save-as-copy'].disabled, false)
+
+    // Verify dirty beforeunload invariant
+    tab1.dispatchFromFrame({ type: 'ocs:dirty', dirty: true })
+    assert.equal(tab1.checkBeforeUnloadBlocked(), true, 'beforeunload must block when dirty')
+
+    // Record ETag before Test C saves and advance past Nextcloud's 1 s mtime ETag bucket
+    const preSaveMeta = await adminClient.propfindFileId('CAD/viewport_associations.dxf')
+    await new Promise((r) => setTimeout(r, 1100))
+
+    // Click Save twice rapidly and emit overlapping ocs:save events
+    await tab1.els['ocs-save-btn'].click()
+    await tab1.els['ocs-save-btn'].click()
+    const reqSave1 = tab1.outboundMessages.find((m) => m.type === 'ocs:request-save')
+    assert(reqSave1, 'Expected ocs:request-save')
+    assert.equal('format' in reqSave1, false, 'ocs:request-save must omit format (Opus Item 1)')
+
+    const v2DxfBytes = Buffer.concat([origDxfBytes, Buffer.from('\n999\nHOST_SAVE\n')])
+    tab1.dispatchFromFrame({
+      type: 'ocs:save',
+      saveId: 'save-1',
+      name: 'viewport_associations.dxf',
+      format: 'dxf',
+      buffer: v2DxfBytes,
+    })
+    tab1.dispatchFromFrame({
+      type: 'ocs:save',
+      saveId: 'save-2',
+      name: 'viewport_associations.dxf',
+      format: 'dxf',
+      buffer: v2DxfBytes,
+    })
+
+    await waitFor(
+      () =>
+        tab1.outboundMessages.filter((m) => m.type === 'ocs:saved').length >= 2 &&
+        tab1.els['ocs-save-btn'].disabled === false,
+      'Tab 1 serialized double-save acks'
+    )
+    // Answer trailing coalesced ocs:request-save from second click if emitted cleanly
+    const reqSaveMsgs = tab1.outboundMessages.filter((m) => m.type === 'ocs:request-save')
+    if (reqSaveMsgs.length > 1) {
+      tab1.dispatchFromFrame({
+        type: 'ocs:save',
+        saveId: 'save-trailing',
+        name: 'viewport_associations.dxf',
+        format: 'dxf',
+        buffer: v2DxfBytes,
+      })
+      await waitFor(
+        () => tab1.outboundMessages.some((m) => m.type === 'ocs:saved' && m.saveId === 'save-trailing'),
+        'Tab 1 trailing coalesced save ack'
+      )
+    }
+
+    const postSaveMeta = await adminClient.propfindFileId('CAD/viewport_associations.dxf')
+    assert.notEqual(postSaveMeta.etag, preSaveMeta.etag, 'Expected ETag to advance after Test C save')
+
+    for (const ack of tab1.outboundMessages.filter((m) => m.type === 'ocs:saved')) {
+      assert.equal(ack.ok, true, `Unexpected save failure: ${JSON.stringify(ack)}`)
+      assert.equal(ack.name, 'CAD/viewport_associations.dxf')
+    }
+    assert.equal(tab1.els['ocs-status'].textContent, 'Saved')
+    // Opus blocker invariant (f561f61): Save ack MUST NOT eagerly clear isDirty; only ocs:dirty clears it
+    assert.equal(
+      tab1.checkBeforeUnloadBlocked(),
+      true,
+      'isDirty must remain true until iframe emits ocs:dirty=false'
+    )
+    tab1.dispatchFromFrame({ type: 'ocs:dirty', dirty: false })
+    assert.equal(
+      tab1.checkBeforeUnloadBlocked(),
+      false,
+      'beforeunload should unblock after ocs:dirty=false'
+    )
+    pass('Test C: js/editor-host.js editable DXF save serialization, ETag update, and ocs:dirty invariant passed')
+
+    // Test D: Cross-user editor2 423 (no takeover) + same-user second tab 423 -> Take over editing
+    const ssrEd2 = await editor2Client.getEditorSsr(dxfId)
+    assert.equal(ssrEd2.dataset.viewOnly, '1')
+    assert(ssrEd2.dataset.lockedBy.length > 0)
+    ed2Tab = await mountEditorHost({
+      client: editor2Client,
+      ssr: ssrEd2,
+      editorHostCode,
+      sessionStorageMap: new Map(),
+    })
+    ed2Tab.dispatchFromFrame({ type: 'ocs:ready' })
+    const openMsgEd2 = await waitFor(
+      () => ed2Tab.outboundMessages.find((m) => m.type === 'ocs:open'),
+      'Editor2 ocs:open'
+    )
+    assert.equal(openMsgEd2.readOnly, true)
+    ed2Tab.dispatchFromFrame({ type: 'ocs:loaded', name: openMsgEd2.name, readOnly: true })
+    assert.match(ed2Tab.els['ocs-mode-badge'].textContent, /^View-only \(Locked by /)
+    assert(ed2Tab.els['ocs-mode-badge'].classList.contains('is-locked'))
+    assert.equal(ed2Tab.els['ocs-takeover-btn'].hidden, true, 'Cross-user locked view must not show Take over button')
+    assert.equal(ed2Tab.els['ocs-save-btn'].hidden, true)
+    ed2Tab.destroy()
+    ed2Tab = null
+
+    const ssrTab2 = await adminClient.getEditorSsr(dxfId)
+    tab2 = await mountEditorHost({
+      client: adminClient,
+      ssr: ssrTab2,
+      editorHostCode,
+      sessionStorageMap: new Map(), // distinct tab sessionStorage
+    })
+    tab2.dispatchFromFrame({ type: 'ocs:ready' })
+    const openMsg2 = await waitFor(
+      () => tab2.outboundMessages.find((m) => m.type === 'ocs:open'),
+      'Tab 2 ocs:open'
+    )
+    assert.equal(openMsg2.readOnly, true)
+    tab2.dispatchFromFrame({ type: 'ocs:loaded', name: openMsg2.name, readOnly: true })
+    assert.equal(tab2.els['ocs-mode-badge'].textContent, 'View-only (Locked by another tab)')
+    assert(tab2.els['ocs-mode-badge'].classList.contains('is-locked'))
+    assert.equal(tab2.els['ocs-takeover-btn'].hidden, false, 'Same-user second tab must show Take over button')
+    assert.equal(tab2.els['ocs-takeover-btn'].disabled, false)
+    assert.equal(tab2.els['ocs-save-btn'].hidden, true)
+
+    const prevOpenCount = tab2.outboundMessages.filter((m) => m.type === 'ocs:open').length
+    await tab2.els['ocs-takeover-btn'].click()
+    const takeoverOpen = await waitFor(
+      () => tab2.outboundMessages.filter((m) => m.type === 'ocs:open')[prevOpenCount],
+      'Tab 2 editable ocs:open after takeover'
+    )
+    assert.equal(takeoverOpen.readOnly, false)
+    assert.equal(takeoverOpen.buffer.byteLength, v2DxfBytes.byteLength)
+    tab2.dispatchFromFrame({ type: 'ocs:loaded', name: takeoverOpen.name, readOnly: false })
+    assert.equal(tab2.els['ocs-mode-badge'].textContent, 'Editable')
+    assert(tab2.els['ocs-mode-badge'].classList.contains('is-editable'))
+    assert.equal(tab2.els['ocs-takeover-btn'].hidden, true)
+    assert.equal(tab2.els['ocs-save-btn'].hidden, false)
+    assert.equal(tab2.els['ocs-save-btn'].disabled, false)
+
+    tab1.destroy()
+    tab1 = tab2
+    tab2 = null
+    pass('Test D: Cross-user locked view (no takeover) and same-user Take over editing -> Editable passed')
+
+    // Test E: Sub-second size-drift conflict + same-size wire 412 conflict modal -> Save as copy -> Target adoption
+    const serverMutBytes = Buffer.concat([v2DxfBytes, Buffer.from('\n999\nCONFLICT_MUT\n')])
+    const mutPut = await adminClient.davFetch(dxfMeta.davPath, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: serverMutBytes,
+    })
+    assert(mutPut.ok, `Out-of-band size-drift PUT failed: HTTP ${mutPut.status}`)
+    await mutPut.arrayBuffer()
+
+    tab1.dispatchFromFrame({ type: 'ocs:dirty', dirty: true })
+    await tab1.els['ocs-save-btn'].click()
+    tab1.dispatchFromFrame({
+      type: 'ocs:save',
+      saveId: 'save-conflict-cancel',
+      name: 'viewport_associations.dxf',
+      format: 'dxf',
+      buffer: v2DxfBytes,
+    })
+
+    await waitFor(
+      () => tab1.els['ocs-conflict-modal'].hidden === false,
+      () =>
+        `Conflict modal visible on size-drift 412 (status=${tab1.els['ocs-status'].textContent}, modalHidden=${tab1.els['ocs-conflict-modal'].hidden}, saveBtnDisabled=${tab1.els['ocs-save-btn'].disabled}, acks=${JSON.stringify(tab1.outboundMessages.filter((m) => m.type === 'ocs:saved'))})`
+    )
+    assert.equal(tab1.els['ocs-conflict-title'].textContent, 'File modified on server')
+    assert.equal(tab1.els['ocs-conflict-save-copy-btn'].focusCalled > 0, true)
+
+    await tab1.els['ocs-conflict-cancel-btn'].click()
+    const cancelAck = await waitFor(
+      () => tab1.outboundMessages.find((m) => m.type === 'ocs:saved' && m.saveId === 'save-conflict-cancel'),
+      'Canceled 412 ack'
+    )
+    assert.equal(cancelAck.ok, false)
+    assert.equal(tab1.els['ocs-conflict-modal'].hidden, true)
+    assert.equal(tab1.checkBeforeUnloadBlocked(), true, 'Keep editing must keep dirty state')
+
+    // Same-size mutation across a 1 s mtime boundary to exercise genuine wire If-Match 412
+    await new Promise((r) => setTimeout(r, 1100))
+    const sameSizeMutBytes = Buffer.from(
+      v2DxfBytes.toString('latin1').replace('HOST_SAVE', 'SERV_SAVE'),
+      'latin1'
+    )
+    assert.equal(sameSizeMutBytes.byteLength, v2DxfBytes.byteLength)
+    assert.equal(sameSizeMutBytes.equals(v2DxfBytes), false)
+    const mutPut2 = await adminClient.davFetch(dxfMeta.davPath, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: sameSizeMutBytes,
+    })
+    assert(mutPut2.ok, `Out-of-band same-size PUT failed: HTTP ${mutPut2.status}`)
+    await mutPut2.arrayBuffer()
+    assert.notEqual(mutPut2.headers.get('etag'), postSaveMeta.etag, 'Out-of-band same-size PUT must rotate ETag')
+
+    await tab1.els['ocs-save-btn'].click()
+    tab1.dispatchFromFrame({
+      type: 'ocs:save',
+      saveId: 'save-conflict-copy',
+      name: 'viewport_associations.dxf',
+      format: 'dxf',
+      buffer: v2DxfBytes,
+    })
+    await waitFor(
+      () => tab1.els['ocs-conflict-modal'].hidden === false,
+      'Conflict modal second trigger'
+    )
+    await tab1.els['ocs-conflict-save-copy-btn'].click()
+
+    const copyAck = await waitFor(
+      () => tab1.outboundMessages.find((m) => m.type === 'ocs:saved' && m.saveId === 'save-conflict-copy'),
+      'Conflict copy save ack'
+    )
+    assert.equal(copyAck.ok, true)
+    const adoptedPath = copyAck.name
+    createdCopiesToDelete.push(adoptedPath)
+    assert.match(adoptedPath, /^CAD\/viewport_associations \([^)]+\)\.dxf$/)
+    assert.equal(tab1.els['ocs-filename'].textContent, adoptedPath.split('/').pop())
+    assert.equal(tab1.els['ocs-save-as-copy'].checked, false)
+    assert.match(tab1.locationObj.pathname, /^\/index\.php\/apps\/opencadstudio\/edit\/\d+$/)
+    const adoptedFileId = Number(tab1.locationObj.pathname.split('/').pop())
+    assert.notEqual(adoptedFileId, dxfId, 'history.replaceState must move to adopted copy fileId')
+
+    // Original file lock should now be released cleanly (editor2 can acquire/open editable)
+    const ssrEd2AfterAdopt = await editor2Client.getEditorSsr(dxfId)
+    assert.equal(ssrEd2AfterAdopt.dataset.lockedBy, '', 'Original file lock should be released after copy adoption')
+
+    // Second save while still in same session must save IN-PLACE to adopted copy (Opus Item 2)
+    await tab1.els['ocs-save-btn'].click()
+    tab1.dispatchFromFrame({
+      type: 'ocs:save',
+      saveId: 'save-adopted-inplace',
+      name: 'viewport_associations.dxf',
+      format: 'dxf',
+      buffer: Buffer.concat([v2DxfBytes, Buffer.from('\n999\nADOPTED_EDIT2\n')]),
+    })
+    const inplaceAck = await waitFor(
+      () => tab1.outboundMessages.find((m) => m.type === 'ocs:saved' && m.saveId === 'save-adopted-inplace'),
+      'In-place save on adopted copy ack'
+    )
+    assert.equal(inplaceAck.ok, true)
+    assert.equal(inplaceAck.name, adoptedPath, 'Second Save must target adopted copy in-place')
+    assert.equal(tab1.els['ocs-status'].textContent, 'Saved')
+
+    // Clean dirty flag & verify pagehide keepalive release
+    tab1.dispatchFromFrame({ type: 'ocs:dirty', dirty: false })
+    await tab1.triggerPageHide()
+    assert(
+      tab1.keepaliveRequests.some((r) => r.url.includes(`/lock/${adoptedFileId}/release`)),
+      `Expected pagehide keepalive release for adopted fileId=${adoptedFileId}`
+    )
+    tab1.destroy()
+    tab1 = null
+    pass(`Test E: 412 modal -> Save as copy (${adoptedPath}, fileId=${adoptedFileId}) -> in-place second Save & pagehide release passed`)
+
+    // Test F: Original .dwg locked Save as copy default leaves original untouched (Opus Item 6)
+    const beforeDwgSha = sha256Hex(origDwgBytes)
+    const ssrDwg = await adminClient.getEditorSsr(dwgId)
+    dwgTab = await mountEditorHost({
+      client: adminClient,
+      ssr: ssrDwg,
+      editorHostCode,
+      sessionStorageMap: new Map(),
+    })
+    dwgTab.dispatchFromFrame({ type: 'ocs:ready' })
+    const openDwg = await waitFor(
+      () => dwgTab.outboundMessages.find((m) => m.type === 'ocs:open'),
+      'DWG ocs:open'
+    )
+    assert.equal(openDwg.readOnly, false)
+    dwgTab.dispatchFromFrame({ type: 'ocs:loaded', name: openDwg.name, readOnly: false })
+    assert.equal(dwgTab.els['ocs-save-as-copy'].checked, true)
+    assert.equal(dwgTab.els['ocs-save-as-copy'].disabled, true)
+    assert.equal(
+      dwgTab.els['ocs-save-copy-label'].textContent,
+      'Save as copy (required for original .dwg)'
+    )
+
+    dwgTab.dispatchFromFrame({ type: 'ocs:dirty', dirty: true })
+    await dwgTab.els['ocs-save-btn'].click()
+    dwgTab.dispatchFromFrame({
+      type: 'ocs:save',
+      saveId: 'save-dwg-1',
+      name: 'page-setups-metric.dwg',
+      format: 'dwg',
+      buffer: origDwgBytes,
+    })
+    const dwgAck = await waitFor(
+      () => dwgTab.outboundMessages.find((m) => m.type === 'ocs:saved' && m.saveId === 'save-dwg-1'),
+      'DWG copy save ack'
+    )
+    assert.equal(dwgAck.ok, true)
+    createdCopiesToDelete.push(dwgAck.name)
+    assert.match(dwgAck.name, /^CAD\/page-setups-metric \([^)]+\)\.dwg$/)
+    assert.equal(dwgTab.els['ocs-save-as-copy'].checked, false)
+    assert.equal(dwgTab.els['ocs-save-as-copy'].disabled, false)
+    assert.equal(dwgTab.els['ocs-save-copy-label'].textContent, 'Save as new copy')
+
+    const afterDwgRes = await adminClient.davFetch(dwgMeta.davPath)
+    const afterDwgBytes = Buffer.from(await afterDwgRes.arrayBuffer())
+    assert.equal(sha256Hex(afterDwgBytes), beforeDwgSha, 'Original .dwg bytes must remain untouched')
+    await dwgTab.triggerPageHide()
+    dwgTab.destroy()
+    dwgTab = null
+    pass(`Test F: Original .dwg forced copy-save (${dwgAck.name}) left original untouched`)
+
+    // Test G: bfcache pagehide -> pageshow recovery (uncontended editable vs contended copy-only)
+    const ssrG = await adminClient.getEditorSsr(dxfId)
+    gTab = await mountEditorHost({
+      client: adminClient,
+      ssr: ssrG,
+      editorHostCode,
+      sessionStorageMap: new Map(),
+    })
+    gTab.dispatchFromFrame({ type: 'ocs:ready' })
+    const openG = await waitFor(
+      () => gTab.outboundMessages.find((m) => m.type === 'ocs:open'),
+      'Test G ocs:open'
+    )
+    assert.equal(openG.readOnly, false)
+    gTab.dispatchFromFrame({ type: 'ocs:loaded', name: openG.name, readOnly: false })
+    assert.equal(gTab.els['ocs-mode-badge'].textContent, 'Editable')
+
+    // G1: Uncontended bfcache hide -> show restores active lock and allows in-place save
+    await gTab.triggerPageHide()
+    assert(
+      gTab.keepaliveRequests.some((r) => r.url.includes(`/lock/${dxfId}/release`)),
+      'Expected Test G1 pagehide keepalive release'
+    )
+    await gTab.triggerPageShow(true)
+    await waitFor(
+      () =>
+        gTab.els['ocs-status'].textContent === 'Ready' &&
+        gTab.els['ocs-mode-badge'].textContent === 'Editable' &&
+        gTab.els['ocs-save-btn'].disabled === false,
+      () =>
+        `Test G1 bfcache re-acquire (status=${gTab.els['ocs-status'].textContent}, badge=${gTab.els['ocs-mode-badge'].textContent}, saveDisabled=${gTab.els['ocs-save-btn'].disabled})`
+    )
+
+    gTab.dispatchFromFrame({ type: 'ocs:dirty', dirty: true })
+    await gTab.els['ocs-save-btn'].click()
+    gTab.dispatchFromFrame({
+      type: 'ocs:save',
+      saveId: 'save-bfcache-inplace',
+      name: 'viewport_associations.dxf',
+      format: 'dxf',
+      buffer: v2DxfBytes,
+    })
+    const gInplaceAck = await waitFor(
+      () => gTab.outboundMessages.find((m) => m.type === 'ocs:saved' && m.saveId === 'save-bfcache-inplace'),
+      'Test G1 bfcache in-place save ack'
+    )
+    assert.equal(gInplaceAck.ok, true)
+    assert.equal(gInplaceAck.name, 'CAD/viewport_associations.dxf')
+    gTab.dispatchFromFrame({ type: 'ocs:dirty', dirty: false })
+
+    // G2: Contended bfcache hide -> editor2 acquires lock -> show enters Copy-only & saves a copy
+    await gTab.triggerPageHide()
+    const ed2AcquireRes = await editor2Client.fetch(`/index.php/apps/opencadstudio/lock/${dxfId}/acquire`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        requesttoken: editor2Client.requestToken,
+      },
+      body: JSON.stringify({ tabId: 'ed2-bfcache' }),
+    })
+    assert.equal(ed2AcquireRes.status, 200, `Expected editor2 lock acquire 200, got ${ed2AcquireRes.status}`)
+    const ed2AcqJson = await ed2AcquireRes.json()
+    assert.equal(ed2AcqJson.acquired, true)
+
+    try {
+      await gTab.triggerPageShow(true)
+      await waitFor(
+        () => gTab.els['ocs-mode-badge'].textContent === 'Copy-only (Lock lost)',
+        () =>
+          `Test G2 contended bfcache copy-only (badge=${gTab.els['ocs-mode-badge'].textContent}, status=${gTab.els['ocs-status'].textContent})`
+      )
+      assert.equal(gTab.els['ocs-save-as-copy'].checked, true)
+      assert.equal(gTab.els['ocs-save-as-copy'].disabled, true)
+
+      gTab.dispatchFromFrame({ type: 'ocs:dirty', dirty: true })
+      await gTab.els['ocs-save-btn'].click()
+      gTab.dispatchFromFrame({
+        type: 'ocs:save',
+        saveId: 'save-bfcache-copy',
+        name: 'viewport_associations.dxf',
+        format: 'dxf',
+        buffer: v2DxfBytes,
+      })
+      const gCopyAck = await waitFor(
+        () => gTab.outboundMessages.find((m) => m.type === 'ocs:saved' && m.saveId === 'save-bfcache-copy'),
+        'Test G2 bfcache contended copy save ack'
+      )
+      assert.equal(gCopyAck.ok, true)
+      createdCopiesToDelete.push(gCopyAck.name)
+      assert.match(gCopyAck.name, /^CAD\/viewport_associations \([^)]+\)\.dxf$/)
+    } finally {
+      await editor2Client
+        .fetch(`/index.php/apps/opencadstudio/lock/${dxfId}/release`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            requesttoken: editor2Client.requestToken,
+          },
+          body: JSON.stringify({ token: ed2AcqJson.token }),
+        })
+        .then((r) => r.arrayBuffer())
+        .catch(() => {})
+    }
+    await gTab.triggerPageHide()
+    gTab.destroy()
+    gTab = null
+    pass('Test G: bfcache pagehide/pageshow recovery and contended copy-only fallback passed')
+
+    console.log('ALL FRONTEND HOST LIVE INTEGRATION TESTS PASSED')
+  } finally {
+    await tab1?.triggerPageHide().catch(() => {})
+    await dwgTab?.triggerPageHide().catch(() => {})
+    await gTab?.triggerPageHide().catch(() => {})
+    tab1?.destroy()
+    tab2?.destroy()
+    ed2Tab?.destroy()
+    dwgTab?.destroy()
+    gTab?.destroy()
+    // Restore original CAD/viewport_associations.dxf bytes and delete temporary copy artifacts
+    await adminClient
+      .davFetch(dxfMeta.davPath, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: origDxfBytes,
+      })
+      .then((res) => res.arrayBuffer())
+      .catch(() => {})
+    for (const relPath of createdCopiesToDelete) {
+      const encoded = `/remote.php/dav/files/${encodeURIComponent(NC_USER)}/${relPath
+        .split('/')
+        .map((s) => encodeURIComponent(s))
+        .join('/')}`
+      await adminClient.davFetch(encoded, { method: 'DELETE' }).catch(() => {})
+    }
+  }
+}
+
+main().catch((err) => {
+  console.error('FAIL:', err)
+  process.exit(1)
+})

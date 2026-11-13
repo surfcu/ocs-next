@@ -105,6 +105,18 @@
     white-space: nowrap;
 }
 
+.ocs-mode-badge.is-editable {
+    background: rgba(45, 164, 78, 0.16);
+    color: #4ad270;
+    border-color: rgba(74, 210, 112, 0.35);
+}
+
+.ocs-mode-badge.is-locked {
+    background: rgba(210, 153, 34, 0.16);
+    color: #e3b341;
+    border-color: rgba(227, 179, 65, 0.35);
+}
+
 .ocs-status {
     flex: 1 1 auto;
     min-width: 0;
@@ -113,6 +125,13 @@
     white-space: nowrap;
     font-size: 12px;
     color: var(--color-text-maxcontrast, #b5b5b5);
+}
+
+.ocs-takeover-btn {
+    margin-left: auto;
+    flex: 0 0 auto;
+    white-space: nowrap;
+    font-size: 12px;
 }
 
 .ocs-save-copy-wrap {
@@ -124,9 +143,11 @@
     white-space: nowrap;
 }
 
+.ocs-takeover-btn[hidden],
 .ocs-save-copy-wrap[hidden],
 .ocs-save-btn[hidden],
 .ocs-host-error[hidden],
+#ocs-conflict-modal[hidden],
 .ocs-host-error-code[hidden],
 #ocs-error-retry-btn[hidden],
 #ocs-error-dismiss-btn[hidden] {

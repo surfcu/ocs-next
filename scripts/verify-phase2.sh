@@ -1,0 +1,398 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CONTAINER_NAME="${OCS_NC_CONTAINER:-ocs-nc-dev}"
+BASE_URL="${OCS_NC_URL:-http://127.0.0.1:8088}"
+NC_USER="${OCS_NC_USER:-admin}"
+NC_PASS="${OCS_NC_PASS:-adminpass123!}"
+VIEWER_USER="${OCS_VIEWER_USER:-viewer}"
+VIEWER_PASS="${OCS_VIEWER_PASS:-viewerpass123!}"
+EDITOR2_USER="${OCS_EDITOR2_USER:-editor2}"
+EDITOR2_PASS="${OCS_EDITOR2_PASS:-editorpass123!}"
+
+pass() { printf 'PASS: %s\n' "$1"; }
+fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
+
+TMP_DIR="$(mktemp -d /tmp/ocs-verify2-XXXXXX)"
+trap 'rm -rf "${TMP_DIR}"' EXIT
+
+nc_login() {
+    local user="$1"
+    local password="$2"
+    local jar="$3"
+    local login_html="${TMP_DIR}/login_${user}.html"
+    curl -sS -c "${jar}" -b "${jar}" "${BASE_URL}/login" -o "${login_html}"
+    local token
+    token="$(python3 - "${login_html}" <<'PY'
+import html, pathlib, re, sys
+raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+m = re.search(r'data-requesttoken="([^"]+)"', raw) or re.search(r'name="requesttoken"\s+value="([^"]+)"', raw)
+if not m:
+    sys.exit(1)
+print(html.unescape(m.group(1)))
+PY
+)"
+    curl -sS -b "${jar}" -c "${jar}" -o /dev/null \
+        -H "Origin: ${BASE_URL}" \
+        -H "Referer: ${BASE_URL}/login" \
+        -H "requesttoken: ${token}" \
+        --data-urlencode "user=${user}" \
+        --data-urlencode "password=${password}" \
+        --data-urlencode "requesttoken=${token}" \
+        --data-urlencode "timezone=UTC" \
+        --data-urlencode "timezone_offset=0" \
+        "${BASE_URL}/login"
+}
+
+extract_requesttoken() {
+    local html_file="$1"
+    python3 - "${html_file}" <<'PY'
+import html, pathlib, re, sys
+raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+m = re.search(r'data-requesttoken="([^"]+)"', raw)
+if not m:
+    sys.exit(1)
+print(html.unescape(m.group(1)))
+PY
+}
+
+get_file_id() {
+    local user="$1"
+    local pattern="$2"
+    docker exec "${CONTAINER_NAME}" php -r '
+        $dbPath = is_file("/var/www/html/data/nextcloud.db") ? "/var/www/html/data/nextcloud.db" : "/var/www/html/data/owncloud.db";
+        $db = new SQLite3($dbPath);
+        $stmt = $db->prepare("SELECT f.fileid FROM oc_filecache f JOIN oc_storages s ON f.storage = s.numeric_id WHERE s.id = :sid AND f.path LIKE :p ORDER BY f.fileid DESC LIMIT 1");
+        $stmt->bindValue(":sid", "home::" . $argv[1], SQLITE3_TEXT);
+        $stmt->bindValue(":p", $argv[2], SQLITE3_TEXT);
+        $res = $stmt->execute()->fetchArray(SQLITE3_ASSOC);
+        echo $res ? $res["fileid"] : "";
+    ' "${user}" "${pattern}"
+}
+
+json_field() {
+    local json_str="$1"
+    local expr="$2"
+    python3 - "${json_str}" "${expr}" <<'PY'
+import json, sys
+data = json.loads(sys.argv[1])
+cur = data
+for part in sys.argv[2].split("."):
+    if isinstance(cur, dict) and part in cur:
+        cur = cur[part]
+    else:
+        cur = None
+        break
+if isinstance(cur, bool):
+    print("true" if cur else "false")
+elif cur is None:
+    print("")
+else:
+    print(cur)
+PY
+}
+
+echo "=== 0. Running Phase 1 baseline checks ==="
+"${ROOT_DIR}/scripts/verify-phase1.sh"
+
+echo "=== 1. Checking manifest, pruned standalone files, and worker Cache-Control headers ==="
+MANIFEST_PATH="${ROOT_DIR}/public/wasm/asset-manifest.json"
+[[ -f "${MANIFEST_PATH}" ]] || fail "Missing ${MANIFEST_PATH}"
+WORKER_VER="$(python3 - "${MANIFEST_PATH}" <<'PY'
+import json, sys
+m = json.load(open(sys.argv[1], encoding="utf-8"))
+assert m.get("js", "").endswith(".js"), m
+assert m.get("wasm", "").endswith(".wasm"), m
+assert len(m.get("workerVersion", "")) >= 8, m
+print(m["workerVersion"])
+PY
+)"
+pass "asset-manifest.json valid (workerVersion=${WORKER_VER})"
+
+for pruned in index.html ocs-control.js sw.js app.webmanifest asset-manifest.json; do
+    code="$(curl -sS -o /dev/null -w '%{http_code}' "${BASE_URL}/custom_apps/opencadstudio/public/wasm/${pruned}")"
+    [[ "${code}" == "404" ]] || fail "Pruned artifact ${pruned} returned ${code}, expected 404"
+done
+pass "Pruned standalone Trunk artifacts and asset-manifest.json return 404"
+
+for nc_asset in ocs-parse-worker.js worker_pkg/ocs_web_worker.js worker_pkg/ocs_web_worker_bg.wasm; do
+    hdr="$(curl -sSI "${BASE_URL}/custom_apps/opencadstudio/public/wasm/${nc_asset}" | tr -d '\r')"
+    grep -qi '^HTTP/.* 200' <<< "${hdr}" || fail "${nc_asset} did not return 200"
+    grep -qi '^Cache-Control:.*no-cache' <<< "${hdr}" || fail "${nc_asset} missing Cache-Control: no-cache"
+done
+pass "Unhashed worker assets serve 200 with Cache-Control: no-cache"
+
+echo "=== 2. Checking /frame worker-ver, /edit SSR modes, and CSRF/permission lock guards ==="
+ADMIN_JAR="${TMP_DIR}/admin.cookies"
+VIEWER_JAR="${TMP_DIR}/viewer.cookies"
+EDITOR2_JAR="${TMP_DIR}/editor2.cookies"
+nc_login "${NC_USER}" "${NC_PASS}" "${ADMIN_JAR}"
+nc_login "${VIEWER_USER}" "${VIEWER_PASS}" "${VIEWER_JAR}"
+nc_login "${EDITOR2_USER}" "${EDITOR2_PASS}" "${EDITOR2_JAR}"
+
+curl -sS -b "${ADMIN_JAR}" "${BASE_URL}/index.php/apps/opencadstudio/frame?embed=1" -o "${TMP_DIR}/frame.html"
+grep -q "data-worker-ver=\"${WORKER_VER}\"" "${TMP_DIR}/frame.html" || fail "/frame missing data-worker-ver=\"${WORKER_VER}\""
+pass "/frame exposes data-worker-ver=\"${WORKER_VER}\""
+
+DXF_ID="$(get_file_id "${NC_USER}" "files/CAD/viewport_associations.dxf")"
+DWG_ID="$(get_file_id "${NC_USER}" "files/CAD/page-setups-metric.dwg")"
+[[ -n "${DXF_ID}" && -n "${DWG_ID}" ]] || fail "Missing CAD fixture file IDs"
+
+# Ensure no lingering lock on DXF_ID from any earlier test run
+docker exec "${CONTAINER_NAME}" php -r '
+    $dbPath = is_file("/var/www/html/data/nextcloud.db") ? "/var/www/html/data/nextcloud.db" : "/var/www/html/data/owncloud.db";
+    $db = new SQLite3($dbPath);
+    $db->exec("DELETE FROM oc_ocs_file_locks WHERE file_id = " . (int)$argv[1]);
+' "${DXF_ID}"
+
+curl -sS -b "${ADMIN_JAR}" "${BASE_URL}/index.php/apps/opencadstudio/edit/${DXF_ID}" -o "${TMP_DIR}/admin_dxf.html"
+grep -q 'data-can-write="1"' "${TMP_DIR}/admin_dxf.html" || fail "Admin edit SSR missing data-can-write=\"1\""
+grep -q 'data-view-only="0"' "${TMP_DIR}/admin_dxf.html" || fail "Admin edit SSR missing data-view-only=\"0\""
+grep -q 'id="ocs-conflict-modal"' "${TMP_DIR}/admin_dxf.html" || fail "Editor template missing #ocs-conflict-modal"
+grep -q 'id="ocs-takeover-btn"' "${TMP_DIR}/admin_dxf.html" || fail "Editor template missing #ocs-takeover-btn"
+grep -q 'id="ocs-save-copy-label"' "${TMP_DIR}/admin_dxf.html" || fail "Editor template missing #ocs-save-copy-label"
+ADMIN_TOKEN="$(extract_requesttoken "${TMP_DIR}/admin_dxf.html")"
+pass "Admin editable DXF SSR and modal markup verified (fileId=${DXF_ID})"
+
+curl -sS -b "${VIEWER_JAR}" "${BASE_URL}/index.php/apps/opencadstudio/edit/${DXF_ID}" -o "${TMP_DIR}/viewer_dxf.html"
+grep -q 'data-can-write="0"' "${TMP_DIR}/viewer_dxf.html" || fail "Viewer SSR missing data-can-write=\"0\""
+grep -q 'data-view-only="1"' "${TMP_DIR}/viewer_dxf.html" || fail "Viewer SSR missing data-view-only=\"1\""
+VIEWER_TOKEN="$(extract_requesttoken "${TMP_DIR}/viewer_dxf.html")"
+
+curl -sS -b "${EDITOR2_JAR}" "${BASE_URL}/index.php/apps/opencadstudio/edit/${DXF_ID}" -o "${TMP_DIR}/editor2_token.html"
+EDITOR2_TOKEN="$(extract_requesttoken "${TMP_DIR}/editor2_token.html")"
+
+CSRF_CODE="$(curl -sS -o /dev/null -w '%{http_code}' -b "${ADMIN_JAR}" -X POST \
+    -H 'Content-Type: application/json' \
+    -d '{"tabId":"csrf-test"}' \
+    "${BASE_URL}/index.php/apps/opencadstudio/lock/${DXF_ID}/acquire")"
+[[ "${CSRF_CODE}" != "200" && "${CSRF_CODE}" != "201" ]] || fail "Lock acquire unexpectedly succeeded without CSRF token (${CSRF_CODE})"
+pass "Lock endpoint rejects missing CSRF token (HTTP ${CSRF_CODE})"
+
+VIEWER_LOCK_CODE="$(curl -sS -o "${TMP_DIR}/viewer_lock.json" -w '%{http_code}' -b "${VIEWER_JAR}" -X POST \
+    -H 'Content-Type: application/json' -H "requesttoken: ${VIEWER_TOKEN}" \
+    -d '{"tabId":"viewer-tab"}' \
+    "${BASE_URL}/index.php/apps/opencadstudio/lock/${DXF_ID}/acquire")"
+[[ "${VIEWER_LOCK_CODE}" == "403" ]] || fail "Expected 403 for viewer lock acquire, got ${VIEWER_LOCK_CODE}"
+pass "Read-only share user lock acquire rejected with HTTP 403"
+
+echo "=== 3. Checking lock acquire, token rotation, stale-release immunity, contention, TTL expiry, and release ==="
+ACQ1_CODE="$(curl -sS -o "${TMP_DIR}/acq1.json" -w '%{http_code}' -b "${ADMIN_JAR}" -X POST \
+    -H 'Content-Type: application/json' -H "requesttoken: ${ADMIN_TOKEN}" \
+    -d '{"tabId":"tab-alpha"}' \
+    "${BASE_URL}/index.php/apps/opencadstudio/lock/${DXF_ID}/acquire")"
+[[ "${ACQ1_CODE}" == "200" ]] || fail "Initial lock acquire failed (${ACQ1_CODE}): $(cat "${TMP_DIR}/acq1.json")"
+ACQ1_JSON="$(cat "${TMP_DIR}/acq1.json")"
+TOKEN_1="$(json_field "${ACQ1_JSON}" "token")"
+[[ -n "${TOKEN_1}" ]] || fail "Missing lock token in acquire response"
+
+ACQ2_CODE="$(curl -sS -o "${TMP_DIR}/acq2.json" -w '%{http_code}' -b "${ADMIN_JAR}" -X POST \
+    -H 'Content-Type: application/json' -H "requesttoken: ${ADMIN_TOKEN}" \
+    -d '{"tabId":"tab-alpha"}' \
+    "${BASE_URL}/index.php/apps/opencadstudio/lock/${DXF_ID}/acquire")"
+[[ "${ACQ2_CODE}" == "200" ]] || fail "Same-tab reload re-acquire failed (${ACQ2_CODE})"
+TOKEN_2="$(json_field "$(cat "${TMP_DIR}/acq2.json")" "token")"
+[[ -n "${TOKEN_2}" && "${TOKEN_2}" != "${TOKEN_1}" ]] || fail "Lock token did not rotate on same-tab re-acquire"
+pass "Lock acquired and token rotated on same-tab reload"
+
+STALE_REL_JSON="$(curl -sS -b "${ADMIN_JAR}" -X POST \
+    -H 'Content-Type: application/json' -H "requesttoken: ${ADMIN_TOKEN}" \
+    -d "{\"token\":\"${TOKEN_1}\"}" \
+    "${BASE_URL}/index.php/apps/opencadstudio/lock/${DXF_ID}/release")"
+[[ "$(json_field "${STALE_REL_JSON}" "released")" == "false" ]] || fail "Stale token unexpectedly released lock: ${STALE_REL_JSON}"
+
+HB_CODE="$(curl -sS -o "${TMP_DIR}/hb.json" -w '%{http_code}' -b "${ADMIN_JAR}" -X POST \
+    -H 'Content-Type: application/json' -H "requesttoken: ${ADMIN_TOKEN}" \
+    -d "{\"token\":\"${TOKEN_2}\"}" \
+    "${BASE_URL}/index.php/apps/opencadstudio/lock/${DXF_ID}/heartbeat")"
+[[ "${HB_CODE}" == "200" && "$(json_field "$(cat "${TMP_DIR}/hb.json")" "ok")" == "true" ]] || fail "Heartbeat failed with rotated token (${HB_CODE})"
+pass "Stale pagehide release blocked; heartbeat succeeded with rotated token"
+
+TAB2_CODE="$(curl -sS -o "${TMP_DIR}/tab2.json" -w '%{http_code}' -b "${ADMIN_JAR}" -X POST \
+    -H 'Content-Type: application/json' -H "requesttoken: ${ADMIN_TOKEN}" \
+    -d '{"tabId":"tab-beta"}' \
+    "${BASE_URL}/index.php/apps/opencadstudio/lock/${DXF_ID}/acquire")"
+[[ "${TAB2_CODE}" == "423" && "$(json_field "$(cat "${TMP_DIR}/tab2.json")" "sameUserOtherTab")" == "true" ]] || fail "Second tab expected 423 sameUserOtherTab=true, got ${TAB2_CODE}: $(cat "${TMP_DIR}/tab2.json")"
+pass "Second browser tab rejected with HTTP 423 (sameUserOtherTab=true)"
+
+ED2_CODE="$(curl -sS -o "${TMP_DIR}/ed2.json" -w '%{http_code}' -b "${EDITOR2_JAR}" -X POST \
+    -H 'Content-Type: application/json' -H "requesttoken: ${EDITOR2_TOKEN}" \
+    -d '{"tabId":"ed2-tab"}' \
+    "${BASE_URL}/index.php/apps/opencadstudio/lock/${DXF_ID}/acquire")"
+[[ "${ED2_CODE}" == "423" && "$(json_field "$(cat "${TMP_DIR}/ed2.json")" "sameUserOtherTab")" == "false" ]] || fail "Cross-user acquire expected 423, got ${ED2_CODE}: $(cat "${TMP_DIR}/ed2.json")"
+
+curl -sS -b "${EDITOR2_JAR}" "${BASE_URL}/index.php/apps/opencadstudio/edit/${DXF_ID}" -o "${TMP_DIR}/ed2_locked.html"
+grep -q 'data-view-only="1"' "${TMP_DIR}/ed2_locked.html" || fail "Cross-user locked SSR missing data-view-only=\"1\""
+grep -qE 'data-locked-by="[^"]+"' "${TMP_DIR}/ed2_locked.html" || fail "Cross-user locked SSR missing non-empty data-locked-by"
+pass "Cross-user acquire returns 423 and SSR renders locked view-only notice"
+
+ED2_FORCE_CODE="$(curl -sS -o "${TMP_DIR}/ed2_force.json" -w '%{http_code}' -b "${EDITOR2_JAR}" -X POST \
+    -H 'Content-Type: application/json' -H "requesttoken: ${EDITOR2_TOKEN}" \
+    -d '{"tabId":"ed2-tab","force":true}' \
+    "${BASE_URL}/index.php/apps/opencadstudio/lock/${DXF_ID}/acquire")"
+[[ "${ED2_FORCE_CODE}" == "423" ]] || fail "Cross-user forced acquire unexpectedly succeeded (${ED2_FORCE_CODE}): $(cat "${TMP_DIR}/ed2_force.json")"
+
+TAKEOVER_CODE="$(curl -sS -o "${TMP_DIR}/takeover.json" -w '%{http_code}' -b "${ADMIN_JAR}" -X POST \
+    -H 'Content-Type: application/json' -H "requesttoken: ${ADMIN_TOKEN}" \
+    -d '{"tabId":"tab-beta","force":true}' \
+    "${BASE_URL}/index.php/apps/opencadstudio/lock/${DXF_ID}/acquire")"
+[[ "${TAKEOVER_CODE}" == "200" ]] || fail "Same-user forced takeover expected 200, got ${TAKEOVER_CODE}: $(cat "${TMP_DIR}/takeover.json")"
+TOKEN_3="$(json_field "$(cat "${TMP_DIR}/takeover.json")" "token")"
+[[ -n "${TOKEN_3}" && "${TOKEN_3}" != "${TOKEN_2}" ]] || fail "Same-user takeover did not rotate lock_token"
+
+OLD_HB_CODE="$(curl -sS -o "${TMP_DIR}/old_hb.json" -w '%{http_code}' -b "${ADMIN_JAR}" -X POST \
+    -H 'Content-Type: application/json' -H "requesttoken: ${ADMIN_TOKEN}" \
+    -d "{\"token\":\"${TOKEN_2}\"}" \
+    "${BASE_URL}/index.php/apps/opencadstudio/lock/${DXF_ID}/heartbeat")"
+[[ "${OLD_HB_CODE}" == "423" && "$(json_field "$(cat "${TMP_DIR}/old_hb.json")" "sameUserOtherTab")" == "true" ]] || fail "Displaced tab heartbeat expected 423 sameUserOtherTab=true, got ${OLD_HB_CODE}: $(cat "${TMP_DIR}/old_hb.json")"
+pass "Cross-user force rejected (423); same-user force takeover rotated token and displaced old tab"
+
+# Expire lock in SQLite to verify TTL purge and heartbeat 409
+docker exec "${CONTAINER_NAME}" php -r '
+    $dbPath = is_file("/var/www/html/data/nextcloud.db") ? "/var/www/html/data/nextcloud.db" : "/var/www/html/data/owncloud.db";
+    $db = new SQLite3($dbPath);
+    $db->exec("UPDATE oc_ocs_file_locks SET expires_at = 1 WHERE file_id = " . (int)$argv[1]);
+' "${DXF_ID}"
+
+EXP_HB_CODE="$(curl -sS -o "${TMP_DIR}/exp_hb.json" -w '%{http_code}' -b "${ADMIN_JAR}" -X POST \
+    -H 'Content-Type: application/json' -H "requesttoken: ${ADMIN_TOKEN}" \
+    -d "{\"token\":\"${TOKEN_3}\"}" \
+    "${BASE_URL}/index.php/apps/opencadstudio/lock/${DXF_ID}/heartbeat")"
+[[ "${EXP_HB_CODE}" == "409" ]] || fail "Expired lock heartbeat expected 409, got ${EXP_HB_CODE}: $(cat "${TMP_DIR}/exp_hb.json")"
+
+REACQ_ED2_CODE="$(curl -sS -o "${TMP_DIR}/ed2_reacq.json" -w '%{http_code}' -b "${EDITOR2_JAR}" -X POST \
+    -H 'Content-Type: application/json' -H "requesttoken: ${EDITOR2_TOKEN}" \
+    -d '{"tabId":"ed2-tab"}' \
+    "${BASE_URL}/index.php/apps/opencadstudio/lock/${DXF_ID}/acquire")"
+[[ "${REACQ_ED2_CODE}" == "200" ]] || fail "Editor2 lock acquire after TTL expiry failed (${REACQ_ED2_CODE})"
+ED2_LOCK_TOKEN="$(json_field "$(cat "${TMP_DIR}/ed2_reacq.json")" "token")"
+
+REL_ED2_CODE="$(curl -sS -o "${TMP_DIR}/ed2_rel.json" -w '%{http_code}' -b "${EDITOR2_JAR}" -X POST \
+    -H 'Content-Type: application/json' -H "requesttoken: ${EDITOR2_TOKEN}" \
+    -d "{\"token\":\"${ED2_LOCK_TOKEN}\"}" \
+    "${BASE_URL}/index.php/apps/opencadstudio/lock/${DXF_ID}/release")"
+[[ "${REL_ED2_CODE}" == "200" && "$(json_field "$(cat "${TMP_DIR}/ed2_rel.json")" "released")" == "true" ]] || fail "Clean release failed (${REL_ED2_CODE})"
+pass "TTL expiry (409 heartbeat), automatic purge recovery, and clean release verified"
+
+echo "=== 4. Checking POST /new (Untitled.dxf, Untitled (2).dxf, read-only 403) ==="
+NEW1_CODE="$(curl -sS -o "${TMP_DIR}/new1.json" -w '%{http_code}' -b "${ADMIN_JAR}" -X POST \
+    -H 'Content-Type: application/json' -H "requesttoken: ${ADMIN_TOKEN}" \
+    -d '{"dir":"/CAD"}' \
+    "${BASE_URL}/index.php/apps/opencadstudio/new")"
+[[ "${NEW1_CODE}" == "201" ]] || fail "POST /new #1 expected 201, got ${NEW1_CODE}: $(cat "${TMP_DIR}/new1.json")"
+NEW1_NAME="$(json_field "$(cat "${TMP_DIR}/new1.json")" "fileName")"
+[[ "${NEW1_NAME}" == "Untitled.dxf" ]] || fail "Expected Untitled.dxf, got ${NEW1_NAME}"
+
+NEW2_CODE="$(curl -sS -o "${TMP_DIR}/new2.json" -w '%{http_code}' -b "${ADMIN_JAR}" -X POST \
+    -H 'Content-Type: application/json' -H "requesttoken: ${ADMIN_TOKEN}" \
+    -d '{"dir":"/CAD"}' \
+    "${BASE_URL}/index.php/apps/opencadstudio/new")"
+[[ "${NEW2_CODE}" == "201" ]] || fail "POST /new #2 expected 201, got ${NEW2_CODE}: $(cat "${TMP_DIR}/new2.json")"
+NEW2_NAME="$(json_field "$(cat "${TMP_DIR}/new2.json")" "fileName")"
+[[ "${NEW2_NAME}" == "Untitled (2).dxf" ]] || fail "Expected Untitled (2).dxf, got ${NEW2_NAME}"
+
+# Verify created file bytes match resources/blank.dxf
+curl -fsS -u "${NC_USER}:${NC_PASS}" "${BASE_URL}/remote.php/dav/files/${NC_USER}/CAD/Untitled.dxf" -o "${TMP_DIR}/dl_untitled.dxf"
+cmp -s "${TMP_DIR}/dl_untitled.dxf" "${ROOT_DIR}/resources/blank.dxf" || fail "Created Untitled.dxf bytes differ from resources/blank.dxf"
+
+# Verify read-only folder /new returns 403 for viewer
+curl -fsS -u "${NC_USER}:${NC_PASS}" -X MKCOL "${BASE_URL}/remote.php/dav/files/${NC_USER}/CAD/_ro_new_test" || true
+RO_SHARE_JSON="$(curl -fsS -u "${NC_USER}:${NC_PASS}" -H "OCS-APIREQUEST: true" -X POST \
+    -d "path=/CAD/_ro_new_test" -d "shareType=0" -d "shareWith=${VIEWER_USER}" -d "permissions=1" \
+    "${BASE_URL}/ocs/v2.php/apps/files_sharing/api/v1/shares?format=json")"
+NEW_RO_CODE="$(curl -sS -o "${TMP_DIR}/new_ro.json" -w '%{http_code}' -b "${VIEWER_JAR}" -X POST \
+    -H 'Content-Type: application/json' -H "requesttoken: ${VIEWER_TOKEN}" \
+    -d '{"dir":"/_ro_new_test"}' \
+    "${BASE_URL}/index.php/apps/opencadstudio/new")"
+[[ "${NEW_RO_CODE}" == "403" ]] || fail "Expected 403 on read-only POST /new, got ${NEW_RO_CODE}: $(cat "${TMP_DIR}/new_ro.json")"
+
+NEW_BAD_CODE="$(curl -sS -o "${TMP_DIR}/new_bad.json" -w '%{http_code}' -b "${ADMIN_JAR}" -X POST \
+    -H 'Content-Type: application/json' -H "requesttoken: ${ADMIN_TOKEN}" \
+    -d '{"dir":"/../../etc"}' \
+    "${BASE_URL}/index.php/apps/opencadstudio/new")"
+[[ "${NEW_BAD_CODE}" == "400" && -n "$(json_field "$(cat "${TMP_DIR}/new_bad.json")" "error")" ]] || fail "Expected 400 JSON error on traversal POST /new, got ${NEW_BAD_CODE}: $(cat "${TMP_DIR}/new_bad.json")"
+
+curl -fsS -u "${NC_USER}:${NC_PASS}" -X DELETE "${BASE_URL}/remote.php/dav/files/${NC_USER}/CAD/Untitled.dxf"
+curl -fsS -u "${NC_USER}:${NC_PASS}" -X DELETE "${BASE_URL}/remote.php/dav/files/${NC_USER}/CAD/Untitled%20(2).dxf"
+curl -fsS -u "${NC_USER}:${NC_PASS}" -X DELETE "${BASE_URL}/remote.php/dav/files/${NC_USER}/CAD/_ro_new_test"
+pass "POST /new creates numbered Untitled DXFs matching blank.dxf and returns JSON 400/403 errors"
+
+echo "=== 5. Checking WebDAV If-Match ETag PUT, 412 conflict protection, and files_versions MOVE restore ==="
+VER_URL="${BASE_URL}/remote.php/dav/files/${NC_USER}/CAD/_versions_verify.dxf"
+V1_FILE="${TMP_DIR}/v1.dxf"
+V2_FILE="${TMP_DIR}/v2.dxf"
+cp "${ROOT_DIR}/resources/blank.dxf" "${V1_FILE}"
+cp "${ROOT_DIR}/tests/fixtures/viewport_associations.dxf" "${V2_FILE}"
+V1_SHA="$(sha256sum "${V1_FILE}" | awk '{print $1}')"
+
+curl -sS -u "${NC_USER}:${NC_PASS}" -X DELETE "${VER_URL}" >/dev/null 2>&1 || true
+curl -fsS -u "${NC_USER}:${NC_PASS}" -T "${V1_FILE}" -H "If-None-Match: *" "${VER_URL}" >/dev/null
+VER_META_XML="$(curl -fsS -u "${NC_USER}:${NC_PASS}" -X PROPFIND -H "Depth: 0" -H "Content-Type: application/xml" \
+    --data '<?xml version="1.0"?><d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns"><d:prop><d:getetag/><oc:fileid/></d:prop></d:propfind>' \
+    "${VER_URL}")"
+read -r ETAG_1 VER_FILE_ID <<<"$(python3 - "${VER_META_XML}" <<'PY'
+import html, re, sys
+xml = sys.argv[1]
+em = re.search(r'<(?:[a-zA-Z0-9_-]+:)?getetag[^>]*>([^<]+)</', xml)
+fm = re.search(r'<(?:[a-zA-Z0-9_-]+:)?fileid[^>]*>([0-9]+)</', xml)
+assert em and fm, xml
+print(html.unescape(em.group(1).strip()), fm.group(1).strip())
+PY
+)"
+
+sleep 1
+PUT_V2_CODE="$(curl -sS -o /dev/null -w '%{http_code}' -u "${NC_USER}:${NC_PASS}" -T "${V2_FILE}" -H "If-Match: ${ETAG_1}" "${VER_URL}")"
+[[ "${PUT_V2_CODE}" == "200" || "${PUT_V2_CODE}" == "204" ]] || fail "In-place If-Match PUT expected 200/204, got ${PUT_V2_CODE}"
+
+STALE_CODE="$(curl -sS -o /dev/null -w '%{http_code}' -u "${NC_USER}:${NC_PASS}" -T "${V1_FILE}" -H "If-Match: ${ETAG_1}" "${VER_URL}")"
+[[ "${STALE_CODE}" == "412" ]] || fail "Stale If-Match PUT expected 412 Precondition Failed, got ${STALE_CODE}"
+pass "WebDAV If-Match PUT succeeded and stale ETag returned 412 Precondition Failed"
+
+VERS_XML="$(curl -fsS -u "${NC_USER}:${NC_PASS}" -X PROPFIND -H "Depth: 1" "${BASE_URL}/remote.php/dav/versions/${NC_USER}/versions/${VER_FILE_ID}")"
+RESTORE_SRC="$(python3 - "${VERS_XML}" "${BASE_URL}" <<'PY'
+import re, sys
+xml, base = sys.argv[1], sys.argv[2].rstrip("/")
+hrefs = re.findall(r'<(?:[a-zA-Z0-9_-]+:)?href>([^<]+)</', xml)
+v_hrefs = sorted(
+    [h for h in hrefs if re.search(r'/versions/\d+/\d+$', h)],
+    key=lambda h: int(h.rsplit("/", 1)[-1]),
+)
+assert len(v_hrefs) >= 2, f"Expected >=2 versions (stored + current), got: {v_hrefs}"
+target = v_hrefs[0]
+print(base + target if target.startswith("/") else target)
+PY
+)"
+
+MOVE_CODE="$(curl -sS -o /dev/null -w '%{http_code}' -u "${NC_USER}:${NC_PASS}" -X MOVE \
+    -H "Destination: ${BASE_URL}/remote.php/dav/versions/${NC_USER}/restore/target" -H "Overwrite: T" \
+    "${RESTORE_SRC}")"
+[[ "${MOVE_CODE}" == "201" || "${MOVE_CODE}" == "204" ]] || fail "Version MOVE restore expected 201/204, got ${MOVE_CODE}"
+
+curl -fsS -u "${NC_USER}:${NC_PASS}" "${VER_URL}" -o "${TMP_DIR}/restored.dxf"
+RESTORED_SHA="$(sha256sum "${TMP_DIR}/restored.dxf" | awk '{print $1}')"
+[[ "${RESTORED_SHA}" == "${V1_SHA}" ]] || fail "Restored DXF SHA-256 (${RESTORED_SHA}) != V1 (${V1_SHA})"
+curl -fsS -u "${NC_USER}:${NC_PASS}" -X DELETE "${VER_URL}" >/dev/null
+pass "files_versions WebDAV MOVE restore recovered exact V1 bytes"
+
+echo "=== 6. Running compiled frontend host + worker integration checks ==="
+docker exec "${CONTAINER_NAME}" php -r '
+    $dbPath = is_file("/var/www/html/data/nextcloud.db") ? "/var/www/html/data/nextcloud.db" : "/var/www/html/data/owncloud.db";
+    $db = new SQLite3($dbPath);
+    $db->exec("DELETE FROM oc_ocs_file_locks WHERE file_id IN (" . (int)$argv[1] . ", " . (int)$argv[2] . ")");
+' "${DXF_ID}" "${DWG_ID}"
+NODE_BIN="${OCS_NODE_BIN:-}"
+if [[ -z "${NODE_BIN}" ]]; then
+    if command -v node >/dev/null 2>&1; then
+        NODE_BIN="$(command -v node)"
+    elif [[ -x /home/surfcu/.local/node/bin/node ]]; then
+        NODE_BIN="/home/surfcu/.local/node/bin/node"
+    else
+        fail "node binary not found; set OCS_NODE_BIN"
+    fi
+fi
+OCS_NC_URL="${BASE_URL}" OCS_NC_USER="${NC_USER}" OCS_NC_PASS="${NC_PASS}" \
+    OCS_EDITOR2_USER="${EDITOR2_USER}" OCS_EDITOR2_PASS="${EDITOR2_PASS}" \
+    "${NODE_BIN}" "${ROOT_DIR}/scripts/verify-frontend-host.mjs"
+
+echo "ALL PHASE 2 CLI CHECKS PASSED"

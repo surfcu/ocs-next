@@ -2,7 +2,7 @@
 
 A thin, self-hosted Nextcloud integration (`opencadstudio`) that opens `.dwg` and `.dxf` files from **Nextcloud Files** inside a bundled WebAssembly build of [Open CAD Studio](https://github.com/HakanSeven12/OpenCADStudio) and writes edits back over WebDAV as new file versions—with **no server-side CAD converter or daemon**.
 
-> **Status:** Early development — **Phase 1 (View-Only Nextcloud App) complete**, entering **Phase 2 (Read/Write Editing + Conflict-Safe Saving)**. Always keep backups of production DWG drawings.
+> **Status:** **Phase 2 (Safe Save-Back & Locking) complete** — entering **Phase 3 (Hardening & Upstream Collaboration)**. Editable `.dxf` sessions save in-place over WebDAV with mandatory `If-Match` ETag checks, conflict prompts (`412` -> Save as copy + session target adoption), `900 s` TTL file locks (`180 s` heartbeat), `+ New -> New DXF drawing`, and `files_versions` recovery; `.dwg` opens keep **Save as copy** locked until Phase 3 desktop CAD `AUDIT`/`RECOVER` gates pass. Always keep backups of production drawings.
 
 ---
 
@@ -25,16 +25,22 @@ ocs-next/
 ├── AGENTS.md                  # Project invariants & phase tracker
 ├── docs/
 │   ├── DEVELOPMENT_PLAN.md    # Phase 0–4 roadmap, risks, and exit gates
-│   └── HOST_BRIDGE_SPEC.md    # window.postMessage protocol & Rust iced bridge blueprint
+│   ├── HOST_BRIDGE_SPEC.md    # window.postMessage protocol & Rust iced bridge blueprint
+│   ├── PHASE_0_REPORT.md      # Pinned v2026.45 build metrics & round-trip audit results
+│   ├── PHASE_1_REPORT.md      # Nextcloud 31 view-only integration & CSP report
+│   ├── PHASE_2_REPORT.md      # Phase 2 safe save-back, locking & Opus fixes report
+│   └── PRE_PHASE_2_OPUS_REVIEW.md
 ├── spike/
 │   ├── build-ocs-wasm.sh      # Clones pinned OpenCADStudio, applies patches/, builds WASM
 │   └── host.html              # Standalone Phase 0 parent-frame test harness (no Nextcloud needed)
 ├── patches/                   # Minimal upstreamable Rust host-bridge patch(es)
 ├── appinfo/                   # Nextcloud manifest (info.xml) & routes
-├── lib/                       # Nextcloud PHP bootstrap & EditorController (scoped WASM CSP)
+├── lib/                       # PHP controllers, LockService TTL locks & RegisterMimeTypes
+├── resources/                 # Bundled CAD templates (blank.dxf for + New menu)
 ├── templates/                 # Outer host template (editor.php) & inner iframe template (frame.php)
-├── src/                       # Vite JS entries (files-action.js & editor-host.js)
-└── public/wasm/               # Compiled Open CAD Studio assets packaged with the Nextcloud app
+├── src/                       # Vite JS entries (files-action.js, editor-host.js, frame-boot.js)
+├── scripts/                   # Dev container helpers & verify-phase{1,2}.sh test suites
+└── public/wasm/               # Compiled Open CAD Studio assets & asset-manifest.json
 ```
 
 ---
@@ -88,7 +94,43 @@ Then open `http://localhost:8080/host.html`, pick a local `.dxf` or `.dwg`, push
    php occ maintenance:mimetype:update-js
    php occ maintenance:mimetype:update-db --repair-filecache
    ```
-   For local Nextcloud 31 Docker testing, run `./scripts/dev-nextcloud.sh up` (and `./scripts/dev-nextcloud.sh down` to clean up).
+   For local Nextcloud 31 Docker testing, run `./scripts/dev-nextcloud.sh up` (and `./scripts/verify-phase2.sh` to run the full Phase 2 suite, or `./scripts/dev-nextcloud.sh down` to clean up).
+
+### Nginx Configuration
+Because [public/wasm/.htaccess](file:///home/surfcu/ocs-next/public/wasm/.htaccess) only applies to Apache, Nextcloud deployments behind **Nginx** must serve `.wasm` with `application/wasm`, compress static payloads, mark content-hashed `OpenCADStudio-*` bundles `immutable`, keep unhashed parser workers `no-cache`, and block direct HTTP access to `asset-manifest.json`:
+
+```nginx
+# Adjust the location prefix if Open CAD Studio lives in apps/ instead of custom_apps/
+location ~ ^/(?:custom_apps|apps)/opencadstudio/public/wasm/asset-manifest\.json$ {
+    deny all;
+    return 404;
+}
+
+location ~ ^/(?:custom_apps|apps)/opencadstudio/public/wasm/OpenCADStudio-[0-9a-f]+(_bg\.wasm|\.js)$ {
+    include mime.types;
+    types {
+        application/wasm wasm;
+    }
+    gzip on;
+    gzip_static on;
+    gzip_types application/wasm application/javascript text/javascript;
+    add_header Cache-Control "public, max-age=31536000, immutable" always;
+    try_files $uri =404;
+}
+
+location ~ ^/(?:custom_apps|apps)/opencadstudio/public/wasm/(ocs-parse-worker\.js|worker_pkg/.+)$ {
+    include mime.types;
+    types {
+        application/wasm wasm;
+    }
+    gzip on;
+    gzip_static on;
+    gzip_types application/wasm application/javascript text/javascript;
+    add_header Cache-Control "no-cache" always;
+    try_files $uri =404;
+}
+```
+*(Ensure `/etc/nginx/mime.types` or your `http {}` block includes `application/wasm wasm;`, and keep Nextcloud's root PHP fallback for `.json` metadata untouched so `/apps/opencadstudio/meta/{name}` continues serving `locale-labels.json`, `discussions.json`, and `videos.json`.)*
 
 ---
 

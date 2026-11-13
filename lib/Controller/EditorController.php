@@ -5,16 +5,27 @@ declare(strict_types=1);
 namespace OCA\OpenCadStudio\Controller;
 
 use OCA\OpenCadStudio\AppInfo\Application;
+use OCA\OpenCadStudio\Service\LockService;
 use OCP\AppFramework\Controller;
 use OCP\AppFramework\Http;
+use OCP\AppFramework\Http\Attribute\NoAdminRequired;
+use OCP\AppFramework\Http\Attribute\NoCSRFRequired;
 use OCP\AppFramework\Http\ContentSecurityPolicy;
 use OCP\AppFramework\Http\EmptyContentSecurityPolicy;
 use OCP\AppFramework\Http\JSONResponse;
 use OCP\AppFramework\Http\TemplateResponse;
 use OCP\Constants;
+use OCP\Files\AlreadyExistsException;
 use OCP\Files\File;
+use OCP\Files\Folder;
+use OCP\Files\ForbiddenException;
+use OCP\Files\InvalidCharacterInPathException;
+use OCP\Files\InvalidPathException;
 use OCP\Files\IRootFolder;
+use OCP\Files\NotEnoughSpaceException;
 use OCP\Files\NotFoundException;
+use OCP\Files\NotPermittedException;
+use OCP\Files\StorageNotAvailableException;
 use OCP\IRequest;
 use OCP\IURLGenerator;
 use OCP\IUserSession;
@@ -34,16 +45,16 @@ class EditorController extends Controller {
         private IRootFolder $rootFolder,
         private IUserSession $userSession,
         private IURLGenerator $urlGenerator,
+        private LockService $lockService,
     ) {
         parent::__construct(Application::APP_ID, $request);
     }
 
     /**
      * Outer Nextcloud page hosting WebDAV integration and the isolated editor iframe.
-     *
-     * @NoAdminRequired
-     * @NoCSRFRequired
      */
+    #[NoAdminRequired]
+    #[NoCSRFRequired]
     public function editor(int $fileId): TemplateResponse {
         $filesIndexUrl = $this->urlGenerator->linkToRoute('files.view.index');
         $outerCsp = new ContentSecurityPolicy();
@@ -121,6 +132,11 @@ class EditorController extends Controller {
         $backToFilesUrl = $this->urlGenerator->linkToRoute('files.view.index', ['dir' => $parentDir]);
         $canWrite = ($file->getPermissions() & Constants::PERMISSION_UPDATE) === Constants::PERMISSION_UPDATE;
 
+        $canonicalFileId = $file->getId();
+        $activeLock = $this->lockService->getActiveLock($canonicalFileId);
+        $lockedByOther = ($activeLock !== null && $activeLock['holderUid'] !== $user->getUID());
+        $lockedBy = $lockedByOther ? ($activeLock['holderDisplayName'] ?: $activeLock['holderUid']) : '';
+
         Util::addScript(Application::APP_ID, 'editor-host');
 
         $frameParams = ['embed' => '1'];
@@ -132,12 +148,13 @@ class EditorController extends Controller {
             Application::APP_ID,
             'editor',
             [
-                'fileId' => $fileId,
+                'fileId' => $canonicalFileId,
                 'fileName' => $file->getName(),
                 'relativePath' => $relativePath,
                 'userId' => $user->getUID(),
                 'canWrite' => $canWrite,
-                'viewOnly' => true,
+                'viewOnly' => (!$canWrite || $lockedByOther),
+                'lockedBy' => $lockedBy,
                 'frameUrl' => $this->urlGenerator->linkToRoute(Application::APP_ID . '.editor.frame', $frameParams),
                 'backToFilesUrl' => $backToFilesUrl,
             ],
@@ -148,26 +165,112 @@ class EditorController extends Controller {
     }
 
     /**
+     * Create a new blank DXF drawing from the Files "+ New" menu.
+     */
+    #[NoAdminRequired]
+    public function createNew(): JSONResponse {
+        $user = $this->userSession->getUser();
+        if ($user === null) {
+            return new JSONResponse(['error' => 'Not authenticated'], Http::STATUS_UNAUTHORIZED);
+        }
+
+        $rawDir = (string)$this->request->getParam('dir', '/');
+        if (str_contains($rawDir, "\0") || preg_match('#(^|/)\.\.(/|$)#', str_replace('\\', '/', $rawDir)) === 1) {
+            return new JSONResponse(['error' => 'Invalid target directory'], Http::STATUS_BAD_REQUEST);
+        }
+
+        $trimmedDir = trim($rawDir, '/');
+        $userFolder = $this->rootFolder->getUserFolder($user->getUID());
+
+        try {
+            $folder = $trimmedDir === '' ? $userFolder : $userFolder->get('/' . $trimmedDir);
+        } catch (NotFoundException) {
+            return new JSONResponse(['error' => 'Target folder not found'], Http::STATUS_NOT_FOUND);
+        } catch (InvalidPathException | InvalidCharacterInPathException) {
+            return new JSONResponse(['error' => 'Invalid target directory'], Http::STATUS_BAD_REQUEST);
+        } catch (NotPermittedException | ForbiddenException) {
+            return new JSONResponse(['error' => 'Permission denied'], Http::STATUS_FORBIDDEN);
+        } catch (StorageNotAvailableException) {
+            return new JSONResponse(['error' => 'Storage temporarily unavailable'], Http::STATUS_SERVICE_UNAVAILABLE);
+        } catch (\Throwable) {
+            return new JSONResponse(['error' => 'Could not access target directory'], Http::STATUS_INTERNAL_SERVER_ERROR);
+        }
+
+        if (!$folder instanceof Folder) {
+            return new JSONResponse(['error' => 'Target path is not a folder'], Http::STATUS_BAD_REQUEST);
+        }
+
+        if (($folder->getPermissions() & Constants::PERMISSION_CREATE) !== Constants::PERMISSION_CREATE) {
+            return new JSONResponse(['error' => 'Permission denied'], Http::STATUS_FORBIDDEN);
+        }
+
+        $templatePath = __DIR__ . '/../../resources/blank.dxf';
+        $bytes = is_file($templatePath) ? file_get_contents($templatePath) : false;
+        if ($bytes === false) {
+            return new JSONResponse(['error' => 'Blank DXF template missing'], Http::STATUS_INTERNAL_SERVER_ERROR);
+        }
+
+        $newFile = null;
+        try {
+            for ($attempt = 1; $attempt <= 50; $attempt++) {
+                $candidate = $attempt === 1 ? 'Untitled.dxf' : "Untitled ({$attempt}).dxf";
+                if ($folder->nodeExists($candidate)) {
+                    continue;
+                }
+                try {
+                    $newFile = $folder->newFile($candidate, $bytes);
+                    break;
+                } catch (AlreadyExistsException) {
+                    continue;
+                }
+            }
+        } catch (NotEnoughSpaceException) {
+            return new JSONResponse(['error' => 'Insufficient storage quota'], Http::STATUS_INSUFFICIENT_STORAGE);
+        } catch (NotPermittedException | ForbiddenException) {
+            return new JSONResponse(['error' => 'Permission denied'], Http::STATUS_FORBIDDEN);
+        } catch (StorageNotAvailableException) {
+            return new JSONResponse(['error' => 'Storage temporarily unavailable'], Http::STATUS_SERVICE_UNAVAILABLE);
+        } catch (\Throwable) {
+            return new JSONResponse(['error' => 'Failed to create DXF drawing'], Http::STATUS_INTERNAL_SERVER_ERROR);
+        }
+
+        if (!$newFile instanceof File) {
+            return new JSONResponse(
+                ['error' => 'Could not allocate an unused Untitled.dxf filename'],
+                Http::STATUS_CONFLICT
+            );
+        }
+
+        $relativePath = ltrim((string)$userFolder->getRelativePath($newFile->getPath()), '/');
+        $editUrl = $this->urlGenerator->linkToRoute(
+            Application::APP_ID . '.editor.editor',
+            ['fileId' => $newFile->getId()]
+        );
+
+        return new JSONResponse([
+            'fileId' => $newFile->getId(),
+            'fileName' => $newFile->getName(),
+            'relativePath' => $relativePath,
+            'editUrl' => $editUrl,
+        ], Http::STATUS_CREATED);
+    }
+
+    /**
      * Isolated iframe endpoint mounting the Open CAD Studio WASM canvas.
      * Scopes 'wasm-unsafe-eval' and blob worker rules strictly to this frame.
-     *
-     * @NoAdminRequired
-     * @NoCSRFRequired
      */
+    #[NoAdminRequired]
+    #[NoCSRFRequired]
     public function frame(): TemplateResponse {
         $wasmDir = __DIR__ . '/../../public/wasm';
-        $jsMatches = glob($wasmDir . '/OpenCADStudio-*.js') ?: [];
-        $wasmMatches = glob($wasmDir . '/OpenCADStudio-*_bg.wasm') ?: [];
-        sort($jsMatches);
-        sort($wasmMatches);
+        [$bundleMissing, $jsFile, $wasmFile, $workerVer] = $this->resolveWasmBundle($wasmDir);
 
-        $bundleMissing = ($jsMatches === [] || $wasmMatches === []);
         $wasmJsUrl = $bundleMissing
             ? ''
-            : $this->urlGenerator->linkTo(Application::APP_ID, 'public/wasm/' . basename($jsMatches[0]));
+            : $this->urlGenerator->linkTo(Application::APP_ID, 'public/wasm/' . $jsFile);
         $wasmBgUrl = $bundleMissing
             ? ''
-            : $this->urlGenerator->linkTo(Application::APP_ID, 'public/wasm/' . basename($wasmMatches[0]));
+            : $this->urlGenerator->linkTo(Application::APP_ID, 'public/wasm/' . $wasmFile);
         $wasmBaseUrl = $bundleMissing ? '' : rtrim(dirname($wasmJsUrl), '/') . '/';
         $logoUrl = is_file($wasmDir . '/logo.svg')
             ? $this->urlGenerator->linkTo(Application::APP_ID, 'public/wasm/logo.svg')
@@ -187,6 +290,7 @@ class EditorController extends Controller {
                 'wasmBaseUrl' => $wasmBaseUrl,
                 'wasmJsUrl' => $wasmJsUrl,
                 'wasmBgUrl' => $wasmBgUrl,
+                'workerVer' => $workerVer,
                 'logoUrl' => $logoUrl,
                 'metaUrlTemplate' => $this->urlGenerator->linkToRoute(
                     Application::APP_ID . '.editor.meta',
@@ -219,10 +323,9 @@ class EditorController extends Controller {
 
     /**
      * Serve bundled JSON metadata assets required by Open CAD Studio WASM.
-     *
-     * @NoAdminRequired
-     * @NoCSRFRequired
      */
+    #[NoAdminRequired]
+    #[NoCSRFRequired]
     public function meta(string $name): JSONResponse {
         if (!in_array($name, self::ALLOWED_META_FILES, true)) {
             return new JSONResponse(['error' => 'Metadata file not found'], Http::STATUS_NOT_FOUND);
@@ -240,5 +343,44 @@ class EditorController extends Controller {
         }
 
         return new JSONResponse($decoded);
+    }
+
+    /**
+     * Pair Trunk JS glue and WASM binaries deterministically via asset-manifest.json,
+     * failing closed if a manifest-less folder contains ambiguous multiples.
+     *
+     * @return array{0: bool, 1: string, 2: string, 3: string}
+     */
+    private function resolveWasmBundle(string $wasmDir): array {
+        $manifestPath = $wasmDir . '/asset-manifest.json';
+        if (is_file($manifestPath)) {
+            $raw = file_get_contents($manifestPath);
+            $manifest = $raw === false ? null : json_decode($raw, true);
+            if (is_array($manifest)) {
+                $js = $manifest['js'] ?? '';
+                $wasm = $manifest['wasm'] ?? '';
+                $workerVer = $manifest['workerVersion'] ?? '';
+                $validJs = is_string($js) && preg_match('/^OpenCADStudio-[0-9a-f]+\.js$/', $js) === 1;
+                $validWasm = is_string($wasm) && preg_match('/^OpenCADStudio-[0-9a-f]+_bg\.wasm$/', $wasm) === 1;
+                if ($validJs && $validWasm && is_file($wasmDir . '/' . $js) && is_file($wasmDir . '/' . $wasm)) {
+                    $safeWorkerVer = (is_string($workerVer) && preg_match('/^[0-9a-f]+$/i', $workerVer) === 1)
+                        ? $workerVer
+                        : '';
+                    return [false, $js, $wasm, $safeWorkerVer];
+                }
+            }
+            return [true, '', '', ''];
+        }
+
+        $jsMatches = glob($wasmDir . '/OpenCADStudio-*.js') ?: [];
+        $wasmMatches = glob($wasmDir . '/OpenCADStudio-*_bg.wasm') ?: [];
+        if (count($jsMatches) !== 1 || count($wasmMatches) !== 1) {
+            return [true, '', '', ''];
+        }
+
+        $workerVer = is_file($wasmDir . '/ocs-parse-worker.js')
+            ? substr(md5((string)@filemtime($wasmDir . '/ocs-parse-worker.js')), 0, 8)
+            : '';
+        return [false, basename($jsMatches[0]), basename($wasmMatches[0]), $workerVer];
     }
 }

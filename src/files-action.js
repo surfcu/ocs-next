@@ -1,8 +1,16 @@
 /**
- * Registers the "Open in Open CAD Studio" action for .dwg and .dxf files in Nextcloud Files.
- * Kept intentionally tiny so multi-version @nextcloud/files updates stay isolated here.
+ * Registers the "Open in Open CAD Studio" action for .dwg/.dxf files and the
+ * "New DXF drawing" entry in Nextcloud Files' "+ New" menu.
  */
-import { registerFileAction, FileAction, DefaultType } from '@nextcloud/files'
+import {
+  registerFileAction,
+  FileAction,
+  DefaultType,
+  addNewFileMenuEntry,
+  NewMenuEntryCategory,
+  Permission,
+} from '@nextcloud/files'
+import { getRequestToken } from '@nextcloud/auth'
 import { generateUrl } from '@nextcloud/router'
 
 const CAD_MIMES = new Set([
@@ -55,3 +63,48 @@ const definition = {
 }
 
 registerFileAction(typeof FileAction === 'function' ? new FileAction(definition) : definition)
+
+if (typeof addNewFileMenuEntry === 'function') {
+  addNewFileMenuEntry({
+    id: 'opencadstudio-new-dxf',
+    category: NewMenuEntryCategory?.CreateNew ?? 1,
+    displayName: 'New DXF drawing',
+    iconSvgInline: CAD_ICON_SVG,
+    order: 50,
+    enabled: (context) => {
+      if (!context || typeof context.permissions !== 'number') return false
+      const createPerm = Permission?.CREATE ?? 4
+      return (context.permissions & createPerm) !== 0
+    },
+    handler: async (context) => {
+      const dir = context?.path || '/'
+      const token = typeof getRequestToken === 'function' ? getRequestToken() : null
+      try {
+        const res = await fetch(generateUrl('/apps/opencadstudio/new'), {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(token ? { requesttoken: token } : {}),
+          },
+          body: JSON.stringify({ dir }),
+        })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok || !data?.editUrl) {
+          const msg = data?.message || data?.error || `Failed to create DXF drawing (HTTP ${res.status})`
+          console.error('[opencadstudio] New DXF creation failed:', msg)
+          if (typeof window !== 'undefined' && typeof window.alert === 'function') {
+            window.alert(msg)
+          }
+          return
+        }
+        window.location.href = data.editUrl
+      } catch (err) {
+        console.error('[opencadstudio] New DXF creation error:', err)
+        if (typeof window !== 'undefined' && typeof window.alert === 'function') {
+          window.alert('Could not create DXF drawing.')
+        }
+      }
+    },
+  })
+}

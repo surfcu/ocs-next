@@ -21,6 +21,7 @@ declare(strict_types=1);
       data-wasm-base="<?php p($_['wasmBaseUrl']); ?>"
       data-wasm-js="<?php p($_['wasmJsUrl']); ?>"
       data-wasm-bg="<?php p($_['wasmBgUrl']); ?>"
+      data-worker-ver="<?php p($_['workerVer'] ?? ''); ?>"
       data-meta-url-template="<?php p($_['metaUrlTemplate']); ?>">
     <div id="loading">
         <div class="spinner"></div>

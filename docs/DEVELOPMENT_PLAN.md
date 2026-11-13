@@ -84,16 +84,16 @@ Clicking a drawing in Nextcloud Files opens it inside the iframe editor in read-
 ## Phase 2: Safe Save-Back & Locking
 Edits write back to Nextcloud safely: never over a file changed concurrently, and always with version recovery. Rough effort: **1–2 weekends**.
 
-- [ ] Enable `ocs:save` → WebDAV `PUT` with `If-Match: <recorded-etag>`
-- [ ] On HTTP `412 Precondition Failed` (ETag mismatch), prompt and save as a timestamped copy instead of overwriting
-- [ ] Default **`.dwg` to "Save as copy"** until Phase 3 proves clean round-trips; allow in-place conditional save for `.dxf`
-- [ ] Confirm `files_versions` records every in-place save and test restoring a prior version from the Files sidebar
-- [ ] Acquire a **time-bounded TTL lock** (e.g., 15 min via `files_lock` / WebDAV `LOCK`) refreshed by a 3-minute JS heartbeat while open, plus best-effort release on close (avoids permanent stale locks on tab crash)
-- [ ] Force `readOnly: true` when user lacks write permissions or another user holds an active lock
-- [ ] Wire `ocs:dirty` to a `beforeunload` unsaved-changes guard
-- [ ] Add "New DXF drawing" template entry to the Nextcloud Files `+ New` menu
+- [x] Enable `ocs:save` → WebDAV `PUT` with `If-Match: <recorded-etag>`
+- [x] On HTTP `412 Precondition Failed` (ETag mismatch), prompt (`#ocs-conflict-modal`) and save as a timestamped copy instead of overwriting (adopting the new copy as the active session target)
+- [x] Default **`.dwg` to "Save as copy"** (`checked` and `disabled` while editing the original `.dwg`) until Phase 3 proves clean round-trips; allow in-place conditional save for `.dxf`
+- [x] Confirm `files_versions` records every in-place save and test restoring a prior version cleanly via Nextcloud SabreDAV (`MOVE .../restore/target`, plus visual Files sidebar click-through recommended in a live desktop browser)
+- [x] Acquire a **time-bounded TTL lock** (`900 s` in `ocs_file_locks`) refreshed by a `180 s` JS heartbeat while open, plus best-effort `pagehide` keepalive release and same-tab token rotation (avoids permanent stale locks on tab crash)
+- [x] Force `readOnly: true` when user lacks write permissions or another user/tab holds an active lock
+- [x] Wire `ocs:dirty` to a `beforeunload` unsaved-changes guard
+- [x] Add "New DXF drawing" template entry (`resources/blank.dxf` via `POST /apps/opencadstudio/new`) to the Nextcloud Files `+ New` menu
 
-**Exit gate:** Edit, save, reopen, version restore, and simulated concurrent edit conflicts all pass with zero lost updates.
+**Exit gate:** Edit, save, conflict prompt/copy adoption, `.dwg` copy safety, lock contention/expiry, `+ New`, and SabreDAV `files_versions` restore all pass automated CLI + compiled `editor-host.js` live-Nextcloud checks with zero lost updates (see [PHASE_2_REPORT.md](PHASE_2_REPORT.md); visual WebGL2 `webview_browser` click-through blocked by environment Hub window requirement).
 
 ---
 

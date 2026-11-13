@@ -31,7 +31,7 @@ function postError(code, message) {
   postToParent('ocs:error', { code, message })
 }
 
-function installAssetShims(wasmBaseUrl, metaUrlTemplate) {
+function installAssetShims(wasmBaseUrl, metaUrlTemplate, workerVer) {
   const NativeWorker = window.Worker
   if (typeof NativeWorker === 'function') {
     window.Worker = class OcsPatchedWorker extends NativeWorker {
@@ -40,7 +40,11 @@ function installAssetShims(wasmBaseUrl, metaUrlTemplate) {
         if (typeof scriptURL === 'string') {
           const clean = scriptURL.replace(/^\.\//, '')
           if (/^ocs-parse-worker\.js(?:$|\?)/.test(clean)) {
-            resolved = new URL(clean, wasmBaseUrl).toString()
+            const urlObj = new URL(clean, wasmBaseUrl)
+            if (workerVer) {
+              urlObj.searchParams.set('b', workerVer)
+            }
+            resolved = urlObj.toString()
           }
         }
         super(resolved, options)
@@ -225,7 +229,7 @@ async function fetchWasmWithProgress(nativeFetch, wasmBgUrl) {
 
 async function boot() {
   if (!body) return
-  const { bundleMissing, wasmBase, wasmJs, wasmBg, metaUrlTemplate } = body.dataset
+  const { bundleMissing, wasmBase, wasmJs, wasmBg, metaUrlTemplate, workerVer } = body.dataset
 
   if (bundleMissing === '1' || !wasmBase || !wasmJs || !wasmBg) {
     postError(
@@ -261,7 +265,7 @@ async function boot() {
   gl = null
 
   const wasmBaseUrl = new URL(wasmBase, window.location.origin)
-  const nativeFetch = installAssetShims(wasmBaseUrl, metaUrlTemplate || '')
+  const nativeFetch = installAssetShims(wasmBaseUrl, metaUrlTemplate || '', workerVer || '')
   localizeSplash()
   observeCanvasAndDiag()
 
