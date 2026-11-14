@@ -123,6 +123,19 @@ for nc_asset in ocs-parse-worker.js worker_pkg/ocs_web_worker.js worker_pkg/ocs_
 done
 pass "Unhashed worker assets serve 200 with Cache-Control: no-cache"
 
+for nc_app_asset in js/files-action.js css/files-action.css; do
+    hdr="$(curl -sSI "${BASE_URL}/custom_apps/opencadstudio/${nc_app_asset}?v=cachecheck" | tr -d '\r')"
+    grep -qi '^HTTP/.* 200' <<< "${hdr}" || fail "${nc_app_asset}?v=cachecheck did not return 200"
+    grep -qi '^Cache-Control:.*no-cache' <<< "${hdr}" || fail "${nc_app_asset}?v=cachecheck missing Cache-Control: no-cache"
+    if grep -qi '^Cache-Control:.*immutable' <<< "${hdr}"; then
+        fail "${nc_app_asset}?v=cachecheck must not be cached as immutable"
+    fi
+done
+curl -sS "${BASE_URL}/custom_apps/opencadstudio/js/files-action.js?v=cachecheck" -o "${TMP_DIR}/files_action_served.js"
+grep -q 'ocs-new-dialog' "${TMP_DIR}/files_action_served.js" || fail "Served js/files-action.js missing ocs-new-dialog"
+grep -q 'ocs-new-backdrop' "${TMP_DIR}/files_action_served.js" || fail "Served js/files-action.js missing ocs-new-backdrop"
+pass "App JS/CSS serve 200 with Cache-Control: no-cache (no immutable) and modal bundle active"
+
 echo "=== 2. Checking /frame worker-ver, /edit SSR modes, and CSRF/permission lock guards ==="
 ADMIN_JAR="${TMP_DIR}/admin.cookies"
 VIEWER_JAR="${TMP_DIR}/viewer.cookies"
@@ -130,6 +143,12 @@ EDITOR2_JAR="${TMP_DIR}/editor2.cookies"
 nc_login "${NC_USER}" "${NC_PASS}" "${ADMIN_JAR}"
 nc_login "${VIEWER_USER}" "${VIEWER_PASS}" "${VIEWER_JAR}"
 nc_login "${EDITOR2_USER}" "${EDITOR2_PASS}" "${EDITOR2_JAR}"
+
+curl -sS -b "${ADMIN_JAR}" "${BASE_URL}/index.php/apps/files/" -o "${TMP_DIR}/files.html"
+grep -q 'opencadstudio/css/files-action\.css' "${TMP_DIR}/files.html" || fail "/apps/files/ missing files-action.css link"
+FILES_ACTION_SRC="$(grep -o 'opencadstudio/js/files-action\.js[^"]*' "${TMP_DIR}/files.html" | head -n 1 || true)"
+[[ -n "${FILES_ACTION_SRC}" ]] || fail "/apps/files/ missing files-action.js script"
+pass "/apps/files/ loads files-action.css and ${FILES_ACTION_SRC}"
 
 curl -sS -b "${ADMIN_JAR}" "${BASE_URL}/index.php/apps/opencadstudio/frame?embed=1" -o "${TMP_DIR}/frame.html"
 grep -q "data-worker-ver=\"${WORKER_VER}\"" "${TMP_DIR}/frame.html" || fail "/frame missing data-worker-ver=\"${WORKER_VER}\""
@@ -275,10 +294,37 @@ REL_ED2_CODE="$(curl -sS -o "${TMP_DIR}/ed2_rel.json" -w '%{http_code}' -b "${ED
 [[ "${REL_ED2_CODE}" == "200" && "$(json_field "$(cat "${TMP_DIR}/ed2_rel.json")" "released")" == "true" ]] || fail "Clean release failed (${REL_ED2_CODE})"
 pass "TTL expiry (409 heartbeat), automatic purge recovery, and clean release verified"
 
-echo "=== 4. Checking POST /new (Untitled.dxf, Untitled (2).dxf, read-only 403) ==="
+echo "=== 4. Checking POST /new (explicit name, 409 duplicate, 400 validation, Untitled fallback, read-only 403) ==="
+curl -sS -u "${NC_USER}:${NC_PASS}" -X DELETE "${BASE_URL}/remote.php/dav/files/${NC_USER}/CAD/_verify_new" >/dev/null 2>&1 || true
+curl -fsS -u "${NC_USER}:${NC_PASS}" -X MKCOL "${BASE_URL}/remote.php/dav/files/${NC_USER}/CAD/_verify_new"
+
+NEW_EXP_CODE="$(curl -sS -o "${TMP_DIR}/new_exp.json" -w '%{http_code}' -b "${ADMIN_JAR}" -X POST \
+    -H 'Content-Type: application/json' -H "requesttoken: ${ADMIN_TOKEN}" \
+    -d '{"dir":"/CAD/_verify_new","name":"floorplan"}' \
+    "${BASE_URL}/index.php/apps/opencadstudio/new")"
+[[ "${NEW_EXP_CODE}" == "201" ]] || fail "POST /new explicit expected 201, got ${NEW_EXP_CODE}: $(cat "${TMP_DIR}/new_exp.json")"
+NEW_EXP_NAME="$(json_field "$(cat "${TMP_DIR}/new_exp.json")" "fileName")"
+[[ "${NEW_EXP_NAME}" == "floorplan.dxf" ]] || fail "Expected floorplan.dxf, got ${NEW_EXP_NAME}"
+curl -fsS -u "${NC_USER}:${NC_PASS}" "${BASE_URL}/remote.php/dav/files/${NC_USER}/CAD/_verify_new/floorplan.dxf" -o "${TMP_DIR}/dl_floorplan.dxf"
+cmp -s "${TMP_DIR}/dl_floorplan.dxf" "${ROOT_DIR}/resources/blank.dxf" || fail "Created floorplan.dxf bytes differ from resources/blank.dxf"
+
+NEW_DUP_CODE="$(curl -sS -o "${TMP_DIR}/new_dup.json" -w '%{http_code}' -b "${ADMIN_JAR}" -X POST \
+    -H 'Content-Type: application/json' -H "requesttoken: ${ADMIN_TOKEN}" \
+    -d '{"dir":"/CAD/_verify_new","name":"floorplan.dxf"}' \
+    "${BASE_URL}/index.php/apps/opencadstudio/new")"
+[[ "${NEW_DUP_CODE}" == "409" && -n "$(json_field "$(cat "${TMP_DIR}/new_dup.json")" "error")" ]] || fail "Expected 409 JSON error on duplicate POST /new, got ${NEW_DUP_CODE}: $(cat "${TMP_DIR}/new_dup.json")"
+
+for bad_name in '../evil' 'drawing.dwg' ''; do
+    BAD_NAME_CODE="$(curl -sS -o "${TMP_DIR}/new_bad_name.json" -w '%{http_code}' -b "${ADMIN_JAR}" -X POST \
+        -H 'Content-Type: application/json' -H "requesttoken: ${ADMIN_TOKEN}" \
+        -d "{\"dir\":\"/CAD/_verify_new\",\"name\":\"${bad_name}\"}" \
+        "${BASE_URL}/index.php/apps/opencadstudio/new")"
+    [[ "${BAD_NAME_CODE}" == "400" && -n "$(json_field "$(cat "${TMP_DIR}/new_bad_name.json")" "error")" ]] || fail "Expected 400 JSON error on invalid name '${bad_name}', got ${BAD_NAME_CODE}: $(cat "${TMP_DIR}/new_bad_name.json")"
+done
+
 NEW1_CODE="$(curl -sS -o "${TMP_DIR}/new1.json" -w '%{http_code}' -b "${ADMIN_JAR}" -X POST \
     -H 'Content-Type: application/json' -H "requesttoken: ${ADMIN_TOKEN}" \
-    -d '{"dir":"/CAD"}' \
+    -d '{"dir":"/CAD/_verify_new"}' \
     "${BASE_URL}/index.php/apps/opencadstudio/new")"
 [[ "${NEW1_CODE}" == "201" ]] || fail "POST /new #1 expected 201, got ${NEW1_CODE}: $(cat "${TMP_DIR}/new1.json")"
 NEW1_NAME="$(json_field "$(cat "${TMP_DIR}/new1.json")" "fileName")"
@@ -286,14 +332,14 @@ NEW1_NAME="$(json_field "$(cat "${TMP_DIR}/new1.json")" "fileName")"
 
 NEW2_CODE="$(curl -sS -o "${TMP_DIR}/new2.json" -w '%{http_code}' -b "${ADMIN_JAR}" -X POST \
     -H 'Content-Type: application/json' -H "requesttoken: ${ADMIN_TOKEN}" \
-    -d '{"dir":"/CAD"}' \
+    -d '{"dir":"/CAD/_verify_new"}' \
     "${BASE_URL}/index.php/apps/opencadstudio/new")"
 [[ "${NEW2_CODE}" == "201" ]] || fail "POST /new #2 expected 201, got ${NEW2_CODE}: $(cat "${TMP_DIR}/new2.json")"
 NEW2_NAME="$(json_field "$(cat "${TMP_DIR}/new2.json")" "fileName")"
 [[ "${NEW2_NAME}" == "Untitled (2).dxf" ]] || fail "Expected Untitled (2).dxf, got ${NEW2_NAME}"
 
 # Verify created file bytes match resources/blank.dxf
-curl -fsS -u "${NC_USER}:${NC_PASS}" "${BASE_URL}/remote.php/dav/files/${NC_USER}/CAD/Untitled.dxf" -o "${TMP_DIR}/dl_untitled.dxf"
+curl -fsS -u "${NC_USER}:${NC_PASS}" "${BASE_URL}/remote.php/dav/files/${NC_USER}/CAD/_verify_new/Untitled.dxf" -o "${TMP_DIR}/dl_untitled.dxf"
 cmp -s "${TMP_DIR}/dl_untitled.dxf" "${ROOT_DIR}/resources/blank.dxf" || fail "Created Untitled.dxf bytes differ from resources/blank.dxf"
 
 # Verify read-only folder /new returns 403 for viewer
@@ -313,10 +359,9 @@ NEW_BAD_CODE="$(curl -sS -o "${TMP_DIR}/new_bad.json" -w '%{http_code}' -b "${AD
     "${BASE_URL}/index.php/apps/opencadstudio/new")"
 [[ "${NEW_BAD_CODE}" == "400" && -n "$(json_field "$(cat "${TMP_DIR}/new_bad.json")" "error")" ]] || fail "Expected 400 JSON error on traversal POST /new, got ${NEW_BAD_CODE}: $(cat "${TMP_DIR}/new_bad.json")"
 
-curl -fsS -u "${NC_USER}:${NC_PASS}" -X DELETE "${BASE_URL}/remote.php/dav/files/${NC_USER}/CAD/Untitled.dxf"
-curl -fsS -u "${NC_USER}:${NC_PASS}" -X DELETE "${BASE_URL}/remote.php/dav/files/${NC_USER}/CAD/Untitled%20(2).dxf"
+curl -fsS -u "${NC_USER}:${NC_PASS}" -X DELETE "${BASE_URL}/remote.php/dav/files/${NC_USER}/CAD/_verify_new"
 curl -fsS -u "${NC_USER}:${NC_PASS}" -X DELETE "${BASE_URL}/remote.php/dav/files/${NC_USER}/CAD/_ro_new_test"
-pass "POST /new creates numbered Untitled DXFs matching blank.dxf and returns JSON 400/403 errors"
+pass "POST /new supports explicit names, 409 conflict, 400 validation, numbered Untitled fallback, and 403"
 
 echo "=== 5. Checking WebDAV If-Match ETag PUT, 412 conflict protection, and files_versions MOVE restore ==="
 VER_URL="${BASE_URL}/remote.php/dav/files/${NC_USER}/CAD/_versions_verify.dxf"

@@ -1,0 +1,12 @@
+<IfModule mod_headers.c>
+    <FilesMatch "^(files-action|editor-host|frame-boot)\.js$">
+        <If "true">
+            Header set Cache-Control "no-cache"
+        </If>
+    </FilesMatch>
+    <FilesMatch "^(files-action|editor|frame)\.css$">
+        <If "true">
+            Header set Cache-Control "no-cache"
+        </If>
+    </FilesMatch>
+</IfModule>

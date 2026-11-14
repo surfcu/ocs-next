@@ -307,7 +307,7 @@ async function runTestAFrameBootWorkerUrl() {
 
   const fakeDoc = {
     body: bodyEl,
-    documentElement: { lang: 'en', dir: 'ltr' },
+    documentElement: { lang: 'en', dir: 'ltr', dataset: { locale: 'en_US' } },
     title: 'Open CAD Studio',
     getElementById: (id) =>
       id === 'ocs-frame-body'
@@ -376,23 +376,277 @@ async function runTestAFrameBootWorkerUrl() {
 }
 
 async function runTestBNewDxfAndWasmWorker(adminClient, adminToken) {
-  const res = await adminClient.fetch('/index.php/apps/opencadstudio/new', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      requesttoken: adminToken,
+  const testNewDir = '/CAD/_verify_host_new'
+  const testNewDavDir = `/remote.php/dav/files/${encodeURIComponent(NC_USER)}/CAD/_verify_host_new`
+  await adminClient.davFetch(testNewDavDir, { method: 'DELETE' }).catch(() => {})
+  const mkRes = await adminClient.davFetch(testNewDavDir, { method: 'MKCOL' })
+  assert(mkRes.status === 201 || mkRes.status === 405, `MKCOL expected 201, got ${mkRes.status}`)
+
+  const filesActionCode = await readFile(resolve(ROOT_DIR, 'js/files-action.js'), 'utf8')
+
+  const makeMockDomNode = (tagName = 'div') => {
+    const listeners = new Map()
+    const attrs = new Map()
+    const cls = makeClassList()
+    const node = {
+      tagName: String(tagName).toUpperCase(),
+      id: '',
+      _className: '',
+      get className() {
+        return Array.from(new Set([...this._className.split(/\s+/).filter(Boolean), ...cls.toArray()])).join(' ')
+      },
+      set className(val) {
+        this._className = String(val || '')
+        for (const token of this._className.split(/\s+/).filter(Boolean)) {
+          cls.add(token)
+        }
+      },
+      classList: cls,
+      children: [],
+      parentNode: null,
+      textContent: '',
+      value: '',
+      type: '',
+      htmlFor: '',
+      autocomplete: '',
+      spellcheck: false,
+      noValidate: false,
+      readOnly: false,
+      disabled: false,
+      selectionRange: null,
+      focusedCount: 0,
+      dataset: {},
+      style: undefined,
+      setAttribute(k, v) {
+        attrs.set(String(k), String(v))
+      },
+      getAttribute(k) {
+        if (k === 'style') return attrs.get('style') ?? null
+        return attrs.get(String(k)) ?? null
+      },
+      removeAttribute(k) {
+        attrs.delete(String(k))
+      },
+      appendChild(child) {
+        child.parentNode = node
+        node.children.push(child)
+        return child
+      },
+      remove() {
+        if (!node.parentNode) return
+        const idx = node.parentNode.children.indexOf(node)
+        if (idx >= 0) node.parentNode.children.splice(idx, 1)
+        node.parentNode = null
+      },
+      focus() {
+        node.focusedCount += 1
+        fakeDoc.activeElement = node
+      },
+      setSelectionRange(start, end) {
+        node.selectionRange = [start, end]
+      },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, new Set())
+        listeners.get(type).add(fn)
+      },
+      removeEventListener(type, fn) {
+        listeners.get(type)?.delete(fn)
+      },
+      async dispatch(type, extra = {}) {
+        const evt = {
+          type,
+          target: node,
+          defaultPrevented: false,
+          preventDefault() {
+            this.defaultPrevented = true
+          },
+          ...extra,
+        }
+        for (const fn of Array.from(listeners.get(type) || [])) {
+          await fn(evt)
+        }
+        return evt
+      },
+      querySelector(selector) {
+        const matchSel = (el) => {
+          if (selector.startsWith('.')) return el.classList.contains(selector.slice(1))
+          if (selector.startsWith('#')) return el.id === selector.slice(1)
+          return el.tagName.toLowerCase() === selector.toLowerCase()
+        }
+        for (const child of node.children) {
+          if (matchSel(child)) return child
+          const nested = child.querySelector(selector)
+          if (nested) return nested
+        }
+        return null
+      },
+    }
+    return node
+  }
+
+  const headEl = makeMockDomNode('head')
+  headEl.dataset.requesttoken = adminToken
+  headEl.setAttribute('data-requesttoken', adminToken)
+  const bodyEl = makeMockDomNode('body')
+  const triggerBtn = makeMockDomNode('button')
+  const docListeners = new Map()
+  const fakeDoc = {
+    head: headEl,
+    body: bodyEl,
+    activeElement: triggerBtn,
+    documentElement: { lang: 'en', dir: 'ltr', dataset: { locale: 'en_US' } },
+    createElement: (tag) => makeMockDomNode(tag),
+    querySelector: (selector) => bodyEl.querySelector(selector),
+    querySelectorAll: () => [],
+    getElementsByTagName: (tag) => (String(tag).toLowerCase() === 'head' ? [headEl] : []),
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, new Set())
+      docListeners.get(type).add(fn)
     },
-    body: JSON.stringify({ dir: '/CAD' }),
+    removeEventListener(type, fn) {
+      docListeners.get(type)?.delete(fn)
+    },
+    async dispatchKey(key) {
+      for (const fn of Array.from(docListeners.get('keydown') || [])) {
+        await fn({ key, preventDefault() {} })
+      }
+    },
+  }
+
+  const makeStorage = () => {
+    const map = new Map()
+    return {
+      getItem: (k) => (map.has(String(k)) ? map.get(String(k)) : null),
+      setItem: (k, v) => map.set(String(k), String(v)),
+      removeItem: (k) => map.delete(String(k)),
+      clear: () => map.clear(),
+    }
+  }
+  const localStorageStub = makeStorage()
+  const sessionStorageStub = makeStorage()
+
+  const postCalls = []
+  const fakeWin = {
+    location: {
+      origin: BASE_URL,
+      href: `${BASE_URL}/index.php/apps/files/`,
+      pathname: '/index.php/apps/files/',
+      protocol: new URL(BASE_URL).protocol,
+      host: new URL(BASE_URL).host,
+    },
+    _oc_webroot: '',
+    OC: {
+      requestToken: adminToken,
+      config: { modRewriteWorking: false },
+    },
+    localStorage: localStorageStub,
+    sessionStorage: sessionStorageStub,
+    btoa: globalThis.btoa,
+    atob: globalThis.atob,
+    fetch: async (url, init = {}) => {
+      postCalls.push({ url: String(url), body: init.body ? JSON.parse(init.body) : null })
+      return adminClient.fetch(String(url), init)
+    },
+    alert(msg) {
+      throw new Error(`Unexpected window.alert in New DXF flow: ${msg}`)
+    },
+  }
+
+  const ctx = vm.createContext({
+    window: fakeWin,
+    self: fakeWin,
+    document: fakeDoc,
+    location: fakeWin.location,
+    navigator: { languages: ['en-US'], language: 'en-US' },
+    OC: fakeWin.OC,
+    localStorage: localStorageStub,
+    sessionStorage: sessionStorageStub,
+    btoa: globalThis.btoa,
+    atob: globalThis.atob,
+    fetch: fakeWin.fetch,
+    console,
+    URL,
+    URLSearchParams,
+    Response,
+    Headers,
+    Set,
+    Map,
+    Proxy,
+    Intl,
   })
-  assert.equal(res.status, 201, `POST /new expected 201, got ${res.status}`)
-  const payload = await res.json()
-  assert.equal(payload.fileName, 'Untitled.dxf')
-  const davPath = `/remote.php/dav/files/${encodeURIComponent(NC_USER)}/${payload.relativePath
-    .split('/')
-    .map((s) => encodeURIComponent(s))
-    .join('/')}`
+  vm.runInContext(filesActionCode, ctx, { filename: 'files-action.js' })
+
+  const entries = fakeWin._nc_newfilemenu?._entries || []
+  const newDxfEntry = entries.find((entry) => entry.id === 'opencadstudio-new-dxf')
+  assert(newDxfEntry, 'files-action.js did not register opencadstudio-new-dxf in _nc_newfilemenu')
+  assert.equal(newDxfEntry.enabled({ permissions: 4 }), true)
+  assert.equal(newDxfEntry.enabled({ permissions: 1 }), false)
 
   try {
+    // 1. Opening "+ New -> New DXF drawing" opens dialog without immediately creating Untitled.dxf
+    newDxfEntry.handler({ path: testNewDir, permissions: 31 }, [{ basename: 'Untitled.dxf' }])
+    assert.equal(postCalls.length, 0, 'Handler must wait for Create button instead of immediate POST /new')
+
+    let backdrop = fakeDoc.querySelector('.ocs-new-backdrop')
+    assert(backdrop, 'Expected .ocs-new-backdrop modal in document.body')
+    let input = backdrop.querySelector('.ocs-new-input')
+    assert.equal(input.value, 'Untitled (1).dxf')
+    assert.deepEqual(input.selectionRange, [0, 'Untitled (1)'.length])
+    const checkNoInlineStyle = (el) => {
+      assert.equal(el.getAttribute('style'), null, `Unexpected inline style attribute on ${el.tagName}`)
+      el.children.forEach(checkNoInlineStyle)
+    }
+    checkNoInlineStyle(backdrop)
+
+    // 2. Cancel closes the dialog cleanly without making requests
+    await backdrop.querySelector('.ocs-new-btn-cancel').dispatch('click')
+    assert.equal(fakeDoc.querySelector('.ocs-new-backdrop'), null, 'Cancel should remove modal')
+    assert.equal(postCalls.length, 0)
+
+    // 3. Re-open, validate client-side duplicate/invalid errors, then create "site-layout.dxf"
+    newDxfEntry.handler({ path: testNewDir, permissions: 31 }, [{ basename: 'Untitled.dxf' }])
+    backdrop = fakeDoc.querySelector('.ocs-new-backdrop')
+    const form = backdrop.querySelector('.ocs-new-dialog')
+    input = backdrop.querySelector('.ocs-new-input')
+    const errorEl = backdrop.querySelector('.ocs-new-error')
+
+    input.value = 'Untitled'
+    await form.dispatch('submit')
+    assert.match(errorEl.textContent, /already exists/i)
+    assert.equal(postCalls.length, 0, 'Client duplicate check must block POST')
+
+    input.value = 'bad/name'
+    await form.dispatch('submit')
+    assert.match(errorEl.textContent, /slashes/i)
+    assert.equal(postCalls.length, 0, 'Client slash check must block POST')
+
+    input.value = 'site-layout'
+    await form.dispatch('submit')
+    await waitFor(
+      () => fakeWin.location.href.includes('/apps/opencadstudio/edit/'),
+      () => `Redirect after Create (href=${fakeWin.location.href}, error=${errorEl.textContent})`
+    )
+    assert.equal(postCalls.length, 1)
+    assert.deepEqual(postCalls[0].body, { dir: testNewDir, name: 'site-layout.dxf' })
+
+    // 4. Stale client folder list hitting server-side 409 Conflict keeps dialog open with inline error
+    backdrop.remove()
+    newDxfEntry.handler({ path: testNewDir, permissions: 31 }, [])
+    backdrop = fakeDoc.querySelector('.ocs-new-backdrop')
+    const dupForm = backdrop.querySelector('.ocs-new-dialog')
+    const dupInput = backdrop.querySelector('.ocs-new-input')
+    const dupErr = backdrop.querySelector('.ocs-new-error')
+    dupInput.value = 'site-layout'
+    await dupForm.dispatch('submit')
+    await waitFor(
+      () => dupErr.textContent.length > 0 && backdrop.querySelector('.ocs-new-btn-create').disabled === false,
+      '409 Conflict inline error in dialog'
+    )
+    assert.match(dupErr.textContent, /already exists/i)
+    await fakeDoc.dispatchKey('Escape')
+    assert.equal(fakeDoc.querySelector('.ocs-new-backdrop'), null, 'Escape should dismiss modal')
+
+    const davPath = `${testNewDavDir}/site-layout.dxf`
     const dl = await adminClient.davFetch(davPath)
     assert.equal(dl.status, 200)
     const dxfBytes = new Uint8Array(await dl.arrayBuffer())
@@ -404,15 +658,17 @@ async function runTestBNewDxfAndWasmWorker(adminClient, adminToken) {
     await workerMod.default(workerWasm)
 
     const stages = []
-    const encoded = workerMod.parse_document(payload.fileName, dxfBytes, false, '', (st) =>
+    const encoded = workerMod.parse_document('site-layout.dxf', dxfBytes, false, '', (st) =>
       stages.push(st)
     )
     const prefixHex = Buffer.from(encoded.slice(0, 16)).toString('hex')
     assert(stages.includes('serialize document'), `Unexpected worker stages: ${stages.join(', ')}`)
     assert.equal(prefixHex, '05000000000008000000000100000000', `Unexpected bincode prefix: ${prefixHex}`)
-    pass(`Test B: Created CAD/${payload.fileName} (${dxfBytes.byteLength} B) parsed cleanly by ocs_web_worker.js`)
+    pass(
+      `Test B: New DXF dialog (default, Cancel, validation, 409) created ${testNewDir}/site-layout.dxf (${dxfBytes.byteLength} B), parsed cleanly by ocs_web_worker.js`
+    )
   } finally {
-    await adminClient.davFetch(davPath, { method: 'DELETE' }).catch(() => {})
+    await adminClient.davFetch(testNewDavDir, { method: 'DELETE' }).catch(() => {})
   }
 }
 
@@ -498,12 +754,27 @@ async function mountEditorHost({ client, ssr, editorHostCode, sessionStorageMap 
   const fakeSessionStorage = makeStorage(sessionStorageMap)
   const fakeLocalStorage = makeStorage(localStorageMap)
 
+  let VmUint8Array = Uint8Array
   const wrappedFetch = async (input, init = {}) => {
     const targetUrl = typeof input === 'string' ? input : input?.url
     if (init && init.keepalive) {
       keepaliveRequests.push({ url: String(targetUrl), method: init.method, body: init.body })
     }
-    return client.fetch(input, init)
+    const resp = await client.fetch(input, init)
+    if (resp && typeof resp.arrayBuffer === 'function') {
+      const origArrayBuffer = resp.arrayBuffer.bind(resp)
+      Object.defineProperty(resp, 'arrayBuffer', {
+        configurable: true,
+        value: async () => {
+          const outerBuf = await origArrayBuffer()
+          const src = new Uint8Array(outerBuf)
+          const vmArr = new VmUint8Array(src.length)
+          vmArr.set(src)
+          return vmArr.buffer
+        },
+      })
+    }
+    return resp
   }
 
   const fakeWin = {
@@ -591,7 +862,7 @@ async function mountEditorHost({ client, ssr, editorHostCode, sessionStorageMap 
   ctxObj.globalThis = ctxObj
 
   const ctx = vm.createContext(ctxObj)
-  const VmUint8Array = vm.runInContext('Uint8Array', ctx)
+  VmUint8Array = vm.runInContext('Uint8Array', ctx)
   vm.runInContext(editorHostCode, ctx, { filename: 'js/editor-host.js' })
 
   for (const fn of docListeners.get('DOMContentLoaded') || []) {

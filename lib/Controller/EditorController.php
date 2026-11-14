@@ -204,6 +204,37 @@ class EditorController extends Controller {
             return new JSONResponse(['error' => 'Permission denied'], Http::STATUS_FORBIDDEN);
         }
 
+        $rawName = $this->request->getParam('name');
+        $explicitName = null;
+        if ($rawName !== null) {
+            if (!is_string($rawName)) {
+                return new JSONResponse(['error' => 'Invalid file name'], Http::STATUS_BAD_REQUEST);
+            }
+            $explicitName = trim($rawName);
+            if (
+                $explicitName === '' ||
+                $explicitName === '.' ||
+                $explicitName === '..' ||
+                str_contains($explicitName, '/') ||
+                str_contains($explicitName, '\\') ||
+                preg_match('/[\x00-\x1f\x7f]/', $explicitName) === 1
+            ) {
+                return new JSONResponse(['error' => 'Invalid file name'], Http::STATUS_BAD_REQUEST);
+            }
+            if (preg_match('/\.dwg$/i', $explicitName) === 1) {
+                return new JSONResponse(
+                    ['error' => 'New drawings must use the .dxf extension'],
+                    Http::STATUS_BAD_REQUEST
+                );
+            }
+            if (preg_match('/\.dxf$/i', $explicitName) !== 1) {
+                $explicitName .= '.dxf';
+            }
+            if (strtolower($explicitName) === '.dxf') {
+                return new JSONResponse(['error' => 'Invalid file name'], Http::STATUS_BAD_REQUEST);
+            }
+        }
+
         $templatePath = __DIR__ . '/../../resources/blank.dxf';
         $bytes = is_file($templatePath) ? file_get_contents($templatePath) : false;
         if ($bytes === false) {
@@ -212,18 +243,35 @@ class EditorController extends Controller {
 
         $newFile = null;
         try {
-            for ($attempt = 1; $attempt <= 50; $attempt++) {
-                $candidate = $attempt === 1 ? 'Untitled.dxf' : "Untitled ({$attempt}).dxf";
-                if ($folder->nodeExists($candidate)) {
-                    continue;
+            if ($explicitName !== null) {
+                if ($folder->nodeExists($explicitName)) {
+                    return new JSONResponse(
+                        ['error' => 'A file with that name already exists'],
+                        Http::STATUS_CONFLICT
+                    );
                 }
-                try {
-                    $newFile = $folder->newFile($candidate, $bytes);
-                    break;
-                } catch (AlreadyExistsException) {
-                    continue;
+                $newFile = $folder->newFile($explicitName, $bytes);
+            } else {
+                for ($attempt = 1; $attempt <= 50; $attempt++) {
+                    $candidate = $attempt === 1 ? 'Untitled.dxf' : "Untitled ({$attempt}).dxf";
+                    if ($folder->nodeExists($candidate)) {
+                        continue;
+                    }
+                    try {
+                        $newFile = $folder->newFile($candidate, $bytes);
+                        break;
+                    } catch (AlreadyExistsException) {
+                        continue;
+                    }
                 }
             }
+        } catch (AlreadyExistsException) {
+            return new JSONResponse(
+                ['error' => 'A file with that name already exists'],
+                Http::STATUS_CONFLICT
+            );
+        } catch (InvalidPathException | InvalidCharacterInPathException) {
+            return new JSONResponse(['error' => 'Invalid file name'], Http::STATUS_BAD_REQUEST);
         } catch (NotEnoughSpaceException) {
             return new JSONResponse(['error' => 'Insufficient storage quota'], Http::STATUS_INSUFFICIENT_STORAGE);
         } catch (NotPermittedException | ForbiddenException) {

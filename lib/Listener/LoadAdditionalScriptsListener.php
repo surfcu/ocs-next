@@ -19,5 +19,6 @@ class LoadAdditionalScriptsListener implements IEventListener {
             return;
         }
         Util::addInitScript(Application::APP_ID, 'files-action');
+        Util::addStyle(Application::APP_ID, 'files-action');
     }
 }
