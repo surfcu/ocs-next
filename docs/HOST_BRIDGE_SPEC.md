@@ -9,14 +9,14 @@ Keeping this protocol generic (modeled on Draw.io's `embed=1` mode, adapted for 
 ## 1. Activation & Security Rules
 
 1. **Activation:** Enabled only when the iframe URL query string contains `embed=1` (e.g., `/apps/opencadstudio/frame?embed=1`). Normal standalone behavior is untouched when `embed=1` is absent.
-   - In `?embed=1` mode, `?file=` deep-links, local OPFS crash-recovery scans, and first-run donation prompts are disabled so the host owns document lifecycle.
+   - In `?embed=1` mode, `?file=` deep-links, local OPFS recent-copy caching (`web_recent`), periodic/recovery OPFS autosaves (`web_autosave`), `navigator.storage.persist()`, standalone `localStorage` session persistence (`web_session`), and first-run donation prompts are disabled so the host owns document storage and lifecycle cleanly even in browsers/contexts where OPFS `getDirectory()` throws `SecurityError`.
    - `window.ocsControl` automation is disabled in `?embed=1` mode unless `?automation=1` is explicitly present (used by the standalone `spike/host.html` verification harness).
 2. **Origin & Source Verification:**
    - **Host listener:** Must check `event.origin === window.location.origin` and `event.source === iframe.contentWindow`.
    - **Iframe listener:** Must check `event.origin === window.location.origin` and `event.source === window.parent`.
    - When calling `postMessage(payload, targetOrigin, transfer)`, always pass `window.location.origin` as `targetOrigin` (never `'*'`).
 3. **Same-Origin Trust Trade-Off:**
-   - Because `event.origin === window.location.origin` and OPFS/WebGL2 workers are used, the iframe runs same-origin without a restrictive `sandbox` that strips `allow-same-origin`. Consequently, the bundled Open CAD Studio WASM runtime executes in the Nextcloud origin (treat the pinned upstream release and `public/wasm/` assets as trusted first-party code).
+   - Because `event.origin === window.location.origin` and dedicated parser Web Workers / WebGL2 contexts are used, the iframe runs same-origin without a restrictive `sandbox` that strips `allow-same-origin`. Consequently, the bundled Open CAD Studio WASM runtime executes in the Nextcloud origin (treat the pinned upstream release and `public/wasm/` assets as trusted first-party code).
 4. **Zero-Copy Binary Transfers:** Drawing payloads (`ArrayBuffer`) are passed in the `transfer` list (`[buffer]`) to avoid copying multi-megabyte DWG files in RAM. On outbound `ocs:save`, the WASM bridge copies serialized bytes into a standalone `Uint8Array` `ArrayBuffer` before transferring so WASM linear memory is never detached.
 
 ---
@@ -69,7 +69,7 @@ Every message is a plain object carrying `source: 'opencadstudio-host'` (parent 
 When `embed=1` is active inside Open CAD Studio:
 - **Save (`Ctrl+S`, `QSAVE`, and toolbar Save):** Serializes the active drawing to bytes in memory and posts `ocs:save` (with `saveId`) to `window.parent` instead of triggering a browser `<a download>` or File System Access picker. If `readOnly: true`, Save emits `ocs:error` (`read_only`).
 - **Non-CAD Exports (PDF, PNG, CSV, ZIP):** Routed through normal `sys::download_bytes` browser downloads and never intercepted as `ocs:save`.
-- **Dirty Tracking & Revision Guard:** Emits `ocs:dirty: { dirty: true }` when edits occur. `finalize_web_save` intentionally leaves `dirty = true` until `ocs:saved: { ok: true, saveId }` arrives **and** the target tab's `(geometry_epoch, edit_revision, camera_generation)` still matches the serialized snapshot. Any edit performed while a save is in flight keeps `dirty = true`.
+- **Dirty Tracking, Save Feedback & Revision Guard:** Emits `ocs:dirty: { dirty: true }` when edits occur. `finalize_web_save` intentionally leaves `dirty = true` and defers printing `Saved: {filename}` until `ocs:saved: { ok: true, saveId }` arrives **and** the target tab's `(geometry_epoch, edit_revision, camera_generation)` still matches the serialized snapshot (updating `tab.current_path` when `ocs:saved.name` names a newly adopted copy). Any edit performed while a save is in flight keeps `dirty = true`.
 
 ---
 
@@ -78,6 +78,6 @@ When `embed=1` is active inside Open CAD Studio:
 Upstream Open CAD Studio already polls web queues every 50 ms via `Message::PollWebControl` in `src/app/view/mod.rs` and `src/app/update/mod.rs`. The `?embed=1` patch plugs cleanly into that existing architecture:
 
 1. `src/io/host_bridge.rs` installs a `window` `"message"` listener (verifying `ev.origin()`, `ev.source == window.parent`, and `data.source == "opencadstudio-host"`), enqueues `HostCommand::{Open, RequestSave, SaveAck}` into a `Mutex<VecDeque<HostCommand>>`, tracks in-flight `PendingSave` snapshots keyed by monotonic `saveId`, and provides `emit_loaded`, `emit_dirty`, `emit_error`, and `emit_save`.
-2. `src/app/mod.rs` (`boot_web()`) suppresses startup modals and OPFS/URL deep-links in embed mode, disables `ocsControl` unless `?automation=1` is set, and calls `host_bridge::install()`.
-3. `src/app/update/file.rs` (`poll_embed_bridge()`) drains commands from `Message::PollWebControl`, replaces prior non-start tabs on `Open`, routes `.dwg`/`.dxf` saves in `on_web_save_serialized` through `host_bridge::emit_save` (leaving non-CAD exports on `download_bytes`), and verifies `saveId` + snapshot epochs on `SaveAck` before clearing `tab.dirty`.
+2. `src/app/mod.rs` (`boot_web()` / `run_web()`), `src/app/recent.rs`, `src/io/web_drop.rs`, `src/app/update/mod.rs`, `src/app/update/dialog.rs`, and `src/app/update/file.rs` suppress startup modals, `?file=` deep-links, OPFS `web_recent`/`web_autosave` access, `navigator.storage.persist()`, and `localStorage` `web_session` persistence in `?embed=1` mode, disable `ocsControl` unless `?automation=1` is set, and call `host_bridge::install()`.
+3. `src/app/update/file.rs` (`poll_embed_bridge()`) drains commands from `Message::PollWebControl`, replaces prior non-start tabs on `Open`, routes `.dwg`/`.dxf` saves in `on_web_save_serialized` through `host_bridge::emit_save` (leaving non-CAD exports on `download_bytes`), and verifies `saveId` + snapshot epochs on `SaveAck` before updating `tab.current_path`, clearing `tab.dirty`, and emitting `Saved: {filename}`.
 4. `src/sys.rs` forwards `set_unsaved_changes_warning` to `host_bridge::emit_dirty`.

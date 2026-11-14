@@ -1,5 +1,5 @@
 diff --git a/src/app/mod.rs b/src/app/mod.rs
-index d3d00e65d..7592e6e6c 100644
+index d3d00e65d..45909acc5 100644
 --- a/src/app/mod.rs
 +++ b/src/app/mod.rs
 @@ -7154,6 +7154,13 @@ impl OpenCADStudio {
@@ -16,8 +16,16 @@ index d3d00e65d..7592e6e6c 100644
          // A web host that intends to automate can opt in before the first
          // control request by setting `opencadstudio.automation` to "1" in
          // localStorage (the same pre-load mechanism the settings use): the
-@@ -7186,10 +7193,14 @@ impl OpenCADStudio {
-         let thumbs_fetch = s.refresh_recent_thumbs();
+@@ -7183,13 +7190,21 @@ impl OpenCADStudio {
+             crate::discussions::fetch_discussions_web(),
+             Message::DiscussionsFetched,
+         );
+-        let thumbs_fetch = s.refresh_recent_thumbs();
++        let thumbs_fetch = if embed_mode {
++            Task::none()
++        } else {
++            s.refresh_recent_thumbs()
++        };
          // Crash-recovery scan: OPFS snapshots newer than a drawing's last
          // saved copy come back as a restore prompt (stale ones are deleted).
 -        let autosave_scan = Task::perform(
@@ -35,7 +43,7 @@ index d3d00e65d..7592e6e6c 100644
          // URL deep link (`?file=…`): a shareable/embeddable link that opens a
          // drawing at boot. An http(s) URL is fetched with the same capped
          // streaming reader the remote-image fetch uses and handed to the
-@@ -7198,7 +7209,9 @@ impl OpenCADStudio {
+@@ -7198,7 +7213,9 @@ impl OpenCADStudio {
          // non-.dwg/.dxf URL tails) is refused with a console warning — the
          // same scheme gate the image fetch applies. Pure parsing/validation
          // lives in `io::web_link` and is unit-tested there.
@@ -46,8 +54,88 @@ index d3d00e65d..7592e6e6c 100644
              let search = web_sys::window()
                  .and_then(|window| window.location().search().ok())
                  .unwrap_or_default();
+@@ -7313,13 +7330,15 @@ pub fn run_web() -> iced::Result {
+     // Best-effort, fire-and-forget: ask the browser not to evict the origin's
+     // storage under pressure — settings (localStorage) and the OPFS recent
+     // copies / autosave snapshots live there. A denial changes nothing.
+-    wasm_bindgen_futures::spawn_local(async {
+-        if let Some(window) = web_sys::window() {
+-            if let Ok(promise) = window.navigator().storage().persist() {
+-                let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
++    if !crate::io::host_bridge::is_embed_mode() {
++        wasm_bindgen_futures::spawn_local(async {
++            if let Some(window) = web_sys::window() {
++                if let Ok(promise) = window.navigator().storage().persist() {
++                    let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
++                }
+             }
+-        }
+-    });
++        });
++    }
+     iced::application(
+         OpenCADStudio::boot_web,
+         OpenCADStudio::update_root,
+diff --git a/src/app/recent.rs b/src/app/recent.rs
+index 605d98cec..2c5b50cbc 100644
+--- a/src/app/recent.rs
++++ b/src/app/recent.rs
+@@ -37,6 +37,10 @@ impl OpenCADStudio {
+     /// late. Cached per path (a `None` result is cached too); safe to call
+     /// repeatedly.
+     pub(super) fn refresh_recent_thumbs(&mut self) -> iced::Task<crate::app::Message> {
++        #[cfg(target_arch = "wasm32")]
++        if crate::io::host_bridge::is_embed_mode() {
++            return iced::Task::none();
++        }
+         let missing: Vec<std::path::PathBuf> = self
+             .recent_files
+             .iter()
+@@ -125,15 +129,19 @@ fn remove_cached_copies(paths: impl IntoIterator<Item = PathBuf>) {
+     let _ = paths;
+ 
+     #[cfg(target_arch = "wasm32")]
+-    for path in paths {
+-        let Some(name) = path
+-            .file_name()
+-            .map(|name| name.to_string_lossy().into_owned())
+-        else {
+-            continue;
+-        };
+-        wasm_bindgen_futures::spawn_local(async move {
+-            let _ = crate::io::web_recent::remove(&name).await;
+-        });
++    if !crate::io::host_bridge::is_embed_mode() {
++        for path in paths {
++            let Some(name) = path
++                .file_name()
++                .map(|name| name.to_string_lossy().into_owned())
++            else {
++                continue;
++            };
++            wasm_bindgen_futures::spawn_local(async move {
++                let _ = crate::io::web_recent::remove(&name).await;
++            });
++        }
++    } else {
++        let _ = paths;
+     }
+ }
+diff --git a/src/app/update/dialog.rs b/src/app/update/dialog.rs
+index de064f959..31e740d1b 100644
+--- a/src/app/update/dialog.rs
++++ b/src/app/update/dialog.rs
+@@ -230,7 +230,7 @@ impl OpenCADStudio {
+                 // would resurrect it after the remove, so defer to the round's
+                 // end (the same guard the save flow uses).
+                 #[cfg(target_arch = "wasm32")]
+-                {
++                if !crate::io::host_bridge::is_embed_mode() {
+                     let key = Self::web_autosave_key(&self.tabs[idx]);
+                     if self.web_autosave_in_flight {
+                         self.web_autosave_clear_after.push(key);
 diff --git a/src/app/update/file.rs b/src/app/update/file.rs
-index 4152b1f54..1911a92d6 100644
+index 4152b1f54..92b35fcaf 100644
 --- a/src/app/update/file.rs
 +++ b/src/app/update/file.rs
 @@ -3245,6 +3245,9 @@ impl OpenCADStudio {
@@ -85,16 +173,108 @@ index 4152b1f54..1911a92d6 100644
          self.finalize_web_save(
              tab_id,
              filename,
-@@ -3408,7 +3427,7 @@ impl OpenCADStudio {
+@@ -3378,19 +3397,25 @@ impl OpenCADStudio {
+         // The save settled (download or in-place write): release the
+         // in-flight slot the on_save_file guard refuses against.
+         crate::io::fs_access::end_web_save(tab_id);
++        let embed_mode = crate::io::host_bridge::is_embed_mode();
++        let hold_for_host_ack = crate::io::host_bridge::holds_dirty_for_ack(&filename);
+         let cache_name = std::path::Path::new(&filename)
+             .file_name()
+             .map(|name| name.to_string_lossy().into_owned())
+             .unwrap_or_else(|| filename.clone());
+         let path = std::path::PathBuf::from(cache_name);
+-        let mut recent_task = Task::perform(
+-            async move {
+-                crate::io::web_recent::store(&path.to_string_lossy(), &bytes)
+-                    .await
+-                    .map(|_| path)
+-            },
+-            Message::WebRecentStored,
+-        );
++        let mut recent_task = if embed_mode {
++            Task::none()
++        } else {
++            Task::perform(
++                async move {
++                    crate::io::web_recent::store(&path.to_string_lossy(), &bytes)
++                        .await
++                        .map(|_| path)
++                },
++                Message::WebRecentStored,
++            )
++        };
+         let Some(i) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
+             return recent_task;
+         };
+@@ -3408,7 +3433,7 @@ impl OpenCADStudio {
          let snapshot_is_current = self.tabs[i].scene.geometry_epoch == geometry_epoch
              && self.tabs[i].edit_revision == edit_revision
              && self.tabs[i].scene.camera_generation == camera_generation;
 -        if snapshot_is_current {
-+        if snapshot_is_current && !crate::io::host_bridge::holds_dirty_for_ack(&filename) {
++        if snapshot_is_current && !hold_for_host_ack {
              self.tabs[i].dirty = false;
              self.tabs[i].scene.note_tables_saved();
          }
-@@ -4230,6 +4249,13 @@ impl OpenCADStudio {
+@@ -3418,30 +3443,34 @@ impl OpenCADStudio {
+         // writing the same key: its write would land AFTER the remove and
+         // resurrect the snapshot (with a newer mtime, so the next scan would
+         // offer it as recoverable). Defer the removes to the end of the round.
+-        let new_key = self.tabs[i]
+-            .current_path
+-            .as_ref()
+-            .map(|path| path.to_string_lossy().into_owned())
+-            .unwrap_or_default();
+-        if self.web_autosave_in_flight {
+-            self.web_autosave_clear_after.push(autosave_key);
+-            if !new_key.is_empty() {
+-                self.web_autosave_clear_after.push(new_key);
+-            }
+-        } else {
+-            recent_task = Task::batch([
+-                recent_task,
+-                Task::perform(
+-                    async move {
+-                        let _ = crate::io::web_autosave::remove(&autosave_key).await;
+-                        let _ = crate::io::web_autosave::remove(&new_key).await;
+-                    },
+-                    |_| Message::Noop,
+-                ),
+-            ]);
++        if !embed_mode {
++            let new_key = self.tabs[i]
++                .current_path
++                .as_ref()
++                .map(|path| path.to_string_lossy().into_owned())
++                .unwrap_or_default();
++            if self.web_autosave_in_flight {
++                self.web_autosave_clear_after.push(autosave_key);
++                if !new_key.is_empty() {
++                    self.web_autosave_clear_after.push(new_key);
++                }
++            } else {
++                recent_task = Task::batch([
++                    recent_task,
++                    Task::perform(
++                        async move {
++                            let _ = crate::io::web_autosave::remove(&autosave_key).await;
++                            let _ = crate::io::web_autosave::remove(&new_key).await;
++                        },
++                        |_| Message::Noop,
++                    ),
++                ]);
++            }
++        }
++        if !hold_for_host_ack {
++            self.command_line
++                .push_output(crate::tf!("Saved: {filename}").as_ref());
+         }
+-        self.command_line
+-            .push_output(crate::tf!("Saved: {filename}").as_ref());
+         Task::batch([recent_task, self.finish_web_save(true)])
+     }
+ 
+@@ -4230,6 +4259,13 @@ impl OpenCADStudio {
              return Task::none();
          }
          if self.read_only {
@@ -108,7 +288,7 @@ index 4152b1f54..1911a92d6 100644
              self.command_line.push_error(
                  crate::t!("Read-only session (--read-only): saving is disabled.").as_ref(),
              );
-@@ -4449,7 +4475,9 @@ impl OpenCADStudio {
+@@ -4449,7 +4485,9 @@ impl OpenCADStudio {
              // A registered host save hook takes the bytes through the
              // download path, so no file picker opens.
              let route = crate::io::fs_access::save_route(
@@ -119,7 +299,26 @@ index 4152b1f54..1911a92d6 100644
                  self.save_plain_reuse_fs_handle,
                  crate::io::fs_access::handle_ext(tab_id).as_deref(),
                  ext,
-@@ -8315,6 +8343,104 @@ impl OpenCADStudio {
+@@ -5296,6 +5334,9 @@ impl OpenCADStudio {
+     /// skipped, with the active index remapped onto the filtered list.
+     #[cfg(target_arch = "wasm32")]
+     pub(super) fn persist_web_session(&self) {
++        if crate::io::host_bridge::is_embed_mode() {
++            return;
++        }
+         let mut names: Vec<String> = Vec::new();
+         let mut active = 0;
+         for (index, tab) in self.tabs.iter().enumerate() {
+@@ -5327,7 +5368,7 @@ impl OpenCADStudio {
+         // path; anything the teardown race leaves behind is caught by the
+         // next boot scan.
+         #[cfg(target_arch = "wasm32")]
+-        {
++        if !crate::io::host_bridge::is_embed_mode() {
+             let mut keys = std::mem::take(&mut self.web_autosave_clear_after);
+             // An in-flight round may still be writing snapshots right now;
+             // its late writes would land AFTER these removes and resurrect
+@@ -8315,6 +8356,126 @@ impl OpenCADStudio {
              Message::PlotStylePanelSavePath,
          )
      }
@@ -193,11 +392,29 @@ index 4152b1f54..1911a92d6 100644
 +                self.aec_drop_acknowledged = false;
 +                self.on_save_dialog_confirm()
 +            }
-+            HostCommand::SaveAck { save_id, ok, error } => {
++            HostCommand::SaveAck {
++                save_id,
++                ok,
++                name,
++                error,
++            } => {
 +                let matched = host_bridge::take_pending_save(save_id.as_deref());
 +                if ok {
++                    let saved_label = name
++                        .as_deref()
++                        .or_else(|| matched.as_ref().map(|p| p.filename.as_str()))
++                        .and_then(|raw| {
++                            std::path::Path::new(raw)
++                                .file_name()
++                                .map(|n| n.to_string_lossy().into_owned())
++                                .filter(|s| !s.is_empty())
++                                .or_else(|| (!raw.is_empty()).then(|| raw.to_string()))
++                        });
 +                    if let Some(p) = matched {
 +                        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == p.tab_id) {
++                            if let Some(ref label) = saved_label {
++                                tab.current_path = Some(std::path::PathBuf::from(label));
++                            }
 +                            if tab.scene.geometry_epoch == p.geometry_epoch
 +                                && tab.edit_revision == p.edit_revision
 +                                && tab.scene.camera_generation == p.camera_generation
@@ -206,6 +423,10 @@ index 4152b1f54..1911a92d6 100644
 +                                tab.scene.note_tables_saved();
 +                            }
 +                        }
++                    }
++                    if let Some(filename) = saved_label {
++                        self.command_line
++                            .push_output(crate::tf!("Saved: {filename}").as_ref());
 +                    }
 +                } else {
 +                    if let Some(p) = matched {
@@ -225,7 +446,7 @@ index 4152b1f54..1911a92d6 100644
  
  #[cfg(test)]
 diff --git a/src/app/update/mod.rs b/src/app/update/mod.rs
-index c959c050d..02ee67c85 100644
+index c959c050d..272d8fa99 100644
 --- a/src/app/update/mod.rs
 +++ b/src/app/update/mod.rs
 @@ -1352,7 +1352,8 @@ impl OpenCADStudio {
@@ -238,7 +459,31 @@ index c959c050d..02ee67c85 100644
              }
              #[cfg(not(target_arch = "wasm32"))]
              Message::PollWebControl => Task::none(),
-@@ -2019,7 +2020,15 @@ impl OpenCADStudio {
+@@ -1418,7 +1419,9 @@ impl OpenCADStudio {
+             // drawing text discovery. Each script has one shared store entry.
+             Message::PollWebFonts => {
+                 #[cfg(target_arch = "wasm32")]
+-                let autosave = if web_autosave_due(self.savetime_min) {
++                let autosave = if !crate::io::host_bridge::is_embed_mode()
++                    && web_autosave_due(self.savetime_min)
++                {
+                     self.on_autosave()
+                 } else {
+                     Task::none()
+@@ -1974,7 +1977,11 @@ impl OpenCADStudio {
+                     }
+                     opening.recovery_bytes = outcome.recovery_bytes.take();
+                 }
+-                if let Some(bytes) = outcome.cache_bytes.take() {
++                if let Some(bytes) = outcome
++                    .cache_bytes
++                    .take()
++                    .filter(|_| !crate::io::host_bridge::is_embed_mode())
++                {
+                     let name = outcome.name.clone();
+                     return Task::perform(
+                         async move {
+@@ -2019,7 +2026,15 @@ impl OpenCADStudio {
                  if self.opening.as_ref().map(|opening| opening.id) != Some(open_id) {
                      return Task::none();
                  }
@@ -254,7 +499,7 @@ index c959c050d..02ee67c85 100644
                  // DXEVAL: an open compares the drawing's extraction tables.
                  let task = match self.evaluate_extraction_tables(
                      self.active_tab,
-@@ -2055,6 +2064,10 @@ impl OpenCADStudio {
+@@ -2055,6 +2070,10 @@ impl OpenCADStudio {
                  if self.opening.as_ref().map(|opening| opening.id) != Some(open_id) {
                      return Task::none();
                  }
@@ -267,10 +512,10 @@ index c959c050d..02ee67c85 100644
                  // instead of holding the request open behind the modal.
 diff --git a/src/io/host_bridge.rs b/src/io/host_bridge.rs
 new file mode 100644
-index 000000000..48595327f
+index 000000000..15fa41cd5
 --- /dev/null
 +++ b/src/io/host_bridge.rs
-@@ -0,0 +1,263 @@
+@@ -0,0 +1,267 @@
 +//! Vendor-neutral `window.postMessage` host bridge activated by `?embed=1`.
 +
 +use std::collections::VecDeque;
@@ -293,6 +538,7 @@ index 000000000..48595327f
 +    SaveAck {
 +        save_id: Option<String>,
 +        ok: bool,
++        name: Option<String>,
 +        error: Option<String>,
 +    },
 +}
@@ -300,6 +546,7 @@ index 000000000..48595327f
 +#[derive(Debug, Clone)]
 +pub struct PendingSave {
 +    pub save_id: String,
++    pub filename: String,
 +    pub tab_id: u64,
 +    pub geometry_epoch: u64,
 +    pub edit_revision: u64,
@@ -402,6 +649,7 @@ index 000000000..48595327f
 +                    "ocs:saved" => Some(HostCommand::SaveAck {
 +                        save_id: str_prop(&data, "saveId"),
 +                        ok: bool_prop(&data, "ok").unwrap_or(false),
++                        name: str_prop(&data, "name"),
 +                        error: str_prop(&data, "error"),
 +                    }),
 +                    _ => None,
@@ -491,6 +739,7 @@ index 000000000..48595327f
 +        }
 +        q.push_back(PendingSave {
 +            save_id: save_id.clone(),
++            filename: name.to_string(),
 +            tab_id,
 +            geometry_epoch,
 +            edit_revision,
@@ -547,6 +796,20 @@ index 68fd951cf..7043cc341 100644
  mod web_worker;
  // Same split as web_autosave: the ?file= deep-link parser (and its tests) are
  // pure and compile everywhere; the fetch/open half is wasm-only.
+diff --git a/src/io/web_drop.rs b/src/io/web_drop.rs
+index f34de307f..f7f30603a 100644
+--- a/src/io/web_drop.rs
++++ b/src/io/web_drop.rs
+@@ -144,7 +144,8 @@ pub async fn open_dropped(
+         .as_ref()
+         .err()
+         .is_some_and(|error| error.recovery_available);
+-    let cache_bytes = result.is_ok().then(|| std::sync::Arc::clone(&bytes));
++    let cache_bytes =
++        (result.is_ok() && !super::host_bridge::is_embed_mode()).then(|| std::sync::Arc::clone(&bytes));
+     crate::io::WebOpenOutcome {
+         name,
+         size_bytes,
 diff --git a/src/sys.rs b/src/sys.rs
 index 33e6a72ff..94fc31090 100644
 --- a/src/sys.rs
