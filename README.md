@@ -97,13 +97,18 @@ Then open `http://localhost:8080/host.html`, pick a local `.dxf` or `.dwg`, push
    For local Nextcloud 31 Docker testing, run `./scripts/dev-nextcloud.sh up` (and `./scripts/verify-phase2.sh` to run the full Phase 2 suite, or `./scripts/dev-nextcloud.sh down` to clean up).
 
 ### Nginx Configuration
-Because [public/wasm/.htaccess](file:///home/surfcu/ocs-next/public/wasm/.htaccess) only applies to Apache, Nextcloud deployments behind **Nginx** must serve `.wasm` with `application/wasm`, compress static payloads, mark content-hashed `OpenCADStudio-*` bundles `immutable`, keep unhashed parser workers `no-cache`, and block direct HTTP access to `asset-manifest.json`:
+Because [public/wasm/.htaccess](file:///home/surfcu/ocs-next/public/wasm/.htaccess) and repo-root [.htaccess](file:///home/surfcu/ocs-next/.htaccess) only apply to Apache, Nextcloud deployments behind **Nginx** must serve `.wasm` with `application/wasm`, compress static payloads, mark content-hashed `OpenCADStudio-*` bundles `immutable`, keep unhashed parser workers and app shell `js/`/`css/` assets `no-cache`, and block direct HTTP access to `asset-manifest.json`:
 
 ```nginx
 # Adjust the location prefix if Open CAD Studio lives in apps/ instead of custom_apps/
 location ~ ^/(?:custom_apps|apps)/opencadstudio/public/wasm/asset-manifest\.json$ {
     deny all;
     return 404;
+}
+
+location ~ ^/(?:custom_apps|apps)/opencadstudio/(?:js|css)/.+\.(?:js|css|mjs|map)$ {
+    add_header Cache-Control "no-cache" always;
+    try_files $uri =404;
 }
 
 location ~ ^/(?:custom_apps|apps)/opencadstudio/public/wasm/OpenCADStudio-[0-9a-f]+(_bg\.wasm|\.js)$ {

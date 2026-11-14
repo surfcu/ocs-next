@@ -148,6 +148,7 @@
 .ocs-save-btn[hidden],
 .ocs-host-error[hidden],
 #ocs-conflict-modal[hidden],
+#ocs-size-modal[hidden],
 .ocs-host-error-code[hidden],
 #ocs-error-retry-btn[hidden],
 #ocs-error-dismiss-btn[hidden] {

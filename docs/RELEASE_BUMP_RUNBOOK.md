@@ -1,0 +1,107 @@
+# Upstream `OCS_REF` Release-Bump Runbook (`ocs-next`)
+
+Repeatable checklist for upgrading the bundled `HakanSeven12/OpenCADStudio` WASM engine (`OCS_REF` in [build-ocs-wasm.sh](file:///home/surfcu/ocs-next/spike/build-ocs-wasm.sh)) inside `ocs-next`.
+
+---
+
+## 1. Prerequisites
+- **Rust / WASM Toolchain:**
+  - `rustup target add wasm32-unknown-unknown`
+  - `trunk` (`trunk build` used by `spike/build-ocs-wasm.sh`)
+  - `wasm-bindgen` matching the exact version pinned inside `vendor/OpenCADStudio/Cargo.lock` (checked automatically at `spike/build-ocs-wasm.sh:98-108`)
+  - `wasm-opt` (`binaryen`, optional/auto-detected in `~/.cache/trunk/wasm-opt-version_131/bin` for worker `.wasm` `-Oz` optimization)
+- **Node.js & Python:** Node (`v20+` / `~/.local/node/bin/node`) for Vite bundles & WASM worker harnesses, `python3` (+ `ezdxf` for offline fixture audits).
+- **Live Nextcloud Dev Container (for integration gates):** Running `ocs-nc-dev` via `./scripts/dev-nextcloud.sh`.
+
+---
+
+## 2. Check & Rebase `patches/0001-web-embed-bridge.patch`
+
+> **Invariant:** Never edit `vendor/OpenCADStudio/` without re-exporting cleanly to `patches/0001-web-embed-bridge.patch`.
+
+1. Inspect the new upstream release notes and fetch tags into the local clone:
+   ```bash
+   git -C vendor/OpenCADStudio fetch --tags origin
+   ```
+2. Reset any transient build tweaks (e.g., `.cargo/config.toml` root opt-level appended during prior builds) and test-checkout the target ref (`<NEW_TAG>`):
+   ```bash
+   git -C vendor/OpenCADStudio reset --hard
+   git -C vendor/OpenCADStudio clean -fd
+   git -C vendor/OpenCADStudio checkout --force <NEW_TAG>
+   ```
+3. Dry-run the embed patch before applying:
+   ```bash
+   git -C vendor/OpenCADStudio apply --check ../../patches/0001-web-embed-bridge.patch
+   ```
+   - If the dry run fails, apply with `--3way`, resolve conflicts cleanly preserving all `?embed=1` protocol contracts in [HOST_BRIDGE_SPEC.md](file:///home/surfcu/ocs-next/docs/HOST_BRIDGE_SPEC.md), ensure any new OPFS/localStorage/service-worker hooks remain gated behind `is_embed_mode()`, and re-export:
+     ```bash
+     git -C vendor/OpenCADStudio diff > patches/0001-web-embed-bridge.patch
+     ```
+4. **Verify Worker Wire Protocol Compatibility:**
+   - Compare `PROTOCOL_VERSION` in `vendor/OpenCADStudio/crates/ocs_save/src/lib.rs` against `?v=` in `vendor/OpenCADStudio/web/ocs-parse-worker.js` and the test prefix in `scripts/verify-dim-blocks.mjs`, `scripts/profile-large-dxf.mjs`, and `scripts/verify-frontend-host.mjs`.
+5. **Confirm `wasm-bindgen-cli` Version Match:**
+   ```bash
+   sed -n '/name = "wasm-bindgen"/{n;p;q;}' vendor/OpenCADStudio/Cargo.lock
+   wasm-bindgen --version
+   ```
+   If `Cargo.lock` bumped `wasm-bindgen`, install the matching `wasm-bindgen-cli` version before building.
+
+---
+
+## 3. Update `OCS_REF` & Rebuild WASM + JS Assets
+
+1. Update the default `OCS_REF` tag in [build-ocs-wasm.sh](file:///home/surfcu/ocs-next/spike/build-ocs-wasm.sh#L15):
+   ```bash
+   OCS_REF="${OCS_REF:-<NEW_TAG>}"
+   ```
+2. Reset `vendor/OpenCADStudio` to clean upstream state so `--force-build` clones/checks out and re-applies patches cleanly, then build and install into `public/wasm/`:
+   ```bash
+   git -C vendor/OpenCADStudio reset --hard
+   git -C vendor/OpenCADStudio clean -fd
+   ./spike/build-ocs-wasm.sh --force-build --install-app
+   ```
+   Confirm the build output verifies:
+   - SRI `sha384` hashes in `vendor/OpenCADStudio/dist/app/index.html`
+   - `public/wasm/asset-manifest.json` updated with new `js`, `wasm`, `workerVersion`, `ocsRef`, and `ocsCommit`
+   - Cache-busted `?v=<N>&b=<workerVersion>` patched inside `public/wasm/ocs-parse-worker.js`
+   - Standalone Trunk files (`index.html`, `ocs-control.js`, `sw.js`, `app.webmanifest`, `fonts/generate.sh`) removed from `public/wasm/`
+3. Rebuild Nextcloud JS bundles (`js/files-action.js`, `js/editor-host.js`, `js/frame-boot.js`):
+   ```bash
+   npm run build
+   ```
+4. When preparing a release commit/tarball:
+   - Bump `<version>` in `appinfo/info.xml` and `version` in `package.json`.
+   - Inside Nextcloud, run `php occ upgrade` (or `php occ maintenance:repair`) and bump theming cachebuster if needed (`php occ config:app:set theming cachebuster --value=<N>`), noting that `.htaccess` already sets `Cache-Control: no-cache` on app `js/*.js` and `css/*.css` while hashed WASM binaries keep `max-age=31536000, immutable`.
+
+---
+
+## 4. Verification Gates (All Required Before Tagging)
+
+1. **DXF/DWG Fixture & `*D` Dimension Block Suite:**
+   ```bash
+   node scripts/verify-dim-blocks.mjs
+   ```
+2. **Large-Drawing (`20–50 MiB+`) Memory & Worker Parse Profile:**
+   ```bash
+   node scripts/profile-large-dxf.mjs
+   ```
+   Record any regression in `parseTotalMs` or `wasmMemAfterMiB` inside [ROUNDTRIP_LOG.md](file:///home/surfcu/ocs-next/docs/ROUNDTRIP_LOG.md).
+3. **Full Nextcloud Integration Suite (Phase 1 CSP/MIME + Phase 2 Save-Back/Locking/New + Phase 3 Config/Shortcuts/Warning Modal):**
+   ```bash
+   ./scripts/verify-phase2.sh
+   ```
+4. **External `ezdxf` & Phase 0 Harness Round-Trip Check:**
+   - Run `spike/host.html` (`?embed=1&automation=1&saveArtifacts=1`) with an interactive Chromium/Firefox session to verify GPU/WebGL2 rendering (`ocs:loaded`), visual canvas output, and `ezdxf` `recover.readfile()` + `doc.audit()` on exported DXFs.
+   - If evaluating lifting `.dwg` Save-as-copy, run external desktop CAD (`AutoCAD`/`BricsCAD`/`ODA`) `AUDIT`/`RECOVER` against every `.dwg` format version row in [ROUNDTRIP_LOG.md §2](file:///home/surfcu/ocs-next/docs/ROUNDTRIP_LOG.md).
+
+---
+
+## 5. Rollback Procedure
+
+If a new `OCS_REF` fails any verification gate:
+```bash
+git checkout -- spike/build-ocs-wasm.sh patches/ public/wasm/ js/
+git -C vendor/OpenCADStudio reset --hard
+git -C vendor/OpenCADStudio clean -fd
+```
+Then re-run `./scripts/verify-phase2.sh` to confirm the prior `OCS_REF` baseline passes cleanly.

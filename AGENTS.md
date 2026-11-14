@@ -20,14 +20,19 @@ Integrate **Open CAD Studio** (`HakanSeven12/OpenCADStudio`, Rust + `iced` + `wg
 - `docs/PHASE_0_REPORT.md` — Pinned `v2026.45` build findings, WASM bundle sizes, and verified Phase 0 round-trip/audit results.
 - `docs/PHASE_1_REPORT.md` — Nextcloud 31 live verification report, scoped CSP headers, MIME setup, and Phase 1 exit gate results.
 - `docs/PHASE_2_REPORT.md` — Phase 2 safe save-back, TTL locking, Opus review resolutions, and verification report.
+- `docs/PHASE_3_REPORT.md` — Phase 3 large-drawing `20/50 MiB` profiling, configurable warning prompt, shortcut isolation, and hardening summary.
+- `docs/ROUNDTRIP_LOG.md` — Fixture & stress test log plus external desktop CAD `.dwg` `AUDIT`/`RECOVER` gate matrix.
+- `docs/UPSTREAM_ISSUES.md` — Root-cause `*D` dimension block findings and ready-to-file upstream issue drafts (`tests/fixtures/repro-shared-dim-block.dxf`).
+- `docs/RELEASE_BUMP_RUNBOOK.md` — Repeatable checklist for bumping `OCS_REF`, rebasing `patches/`, rebuilding WASM/JS assets, and running verification gates.
 - `docs/PRE_PHASE_2_OPUS_REVIEW.md` — Pre-Phase-2 Claude Opus 5.5 gate audit verdict, resolved blocker, and Phase 2–4 hardening checklist.
+- `docs/PHASE_3_OPUS_REVIEW.md` — Phase 2 & 3 Claude Opus 5.5 gate audit verdict (`APPROVED`), resolved `B1`/`L10` items, and Phase 4 hardening checklist.
 - `spike/` — Standalone Phase 0 browser harness (`spike/host.html`) and upstream WASM build script (`spike/build-ocs-wasm.sh`).
 - `patches/` — Rebaseable git patches applied onto pinned `HakanSeven12/OpenCADStudio` releases until merged upstream.
 - `appinfo/`, `lib/`, `templates/`, `src/` — Nextcloud app shell (`opencadstudio`).
 
 ## Current Status
-- **Active Phase:** Phase 3 (Hardening & Upstream Collaboration) — Phase 0, Phase 1, and Phase 2 are complete (see `docs/PHASE_0_REPORT.md`, `docs/PHASE_1_REPORT.md`, and `docs/PHASE_2_REPORT.md`).
+- **Active Phase:** Phase 3 (Hardening & Upstream Collaboration) — Phase 0, Phase 1, Phase 2, and in-repo Phase 3 hardening tasks are complete (see `docs/PHASE_3_REPORT.md`); external gates remain before Phase 4.
 - **Next Immediate Tasks:**
-  1. Run external desktop CAD (`AutoCAD`/`BricsCAD`/`ODA`) `AUDIT`/`RECOVER` matrix on round-tripped `.dwg` files before considering optional in-place `.dwg` saves.
-  2. Track anonymous `*D` dimension block round-trip behavior (`viewport_associations.dxf`, `page-setups-metric.dxf`) and file minimal upstream repros.
-  3. Profile `20–50 MB+` drawing memory/load times, verify keyboard shortcuts across browsers, and add configurable file-size warning prompts.
+  1. Run external desktop CAD (`AutoCAD`/`BricsCAD`/`ODA`) `AUDIT`/`RECOVER` matrix on round-tripped `.dwg` files (`docs/ROUNDTRIP_LOG.md §2`) before considering optional in-place `.dwg` saves.
+  2. File upstream issue draft (`docs/UPSTREAM_ISSUES.md §2` + `tests/fixtures/repro-shared-dim-block.dxf`) and `?embed=1` PR against `HakanSeven12/OpenCADStudio`.
+  3. Complete 1-month real-drawing dogfooding and evaluate optional sibling XREF/`.shx`/`.ctb` resolution (`ocs:fetch-relative`).

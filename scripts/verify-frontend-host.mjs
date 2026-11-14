@@ -180,7 +180,8 @@ class NcHttpClient {
     }
     const token = unescapeHtml(rtMatch[1])
     this.requestToken = token
-    return { requestToken: token, dataset: attrs, path }
+    const deferredSrc = /<iframe id="ocs-editor-frame"[\s\S]*?data-deferred-src="1"/.test(html)
+    return { requestToken: token, dataset: attrs, path, deferredSrc }
   }
 
   async propfindFileId(davRelativePath) {
@@ -679,6 +680,7 @@ async function mountEditorHost({ client, ssr, editorHostCode, sessionStorageMap 
   const timeouts = new Set()
   const outboundMessages = []
   const keepaliveRequests = []
+  const fetchHistory = []
 
   let currentHref = `${BASE_URL}${ssr.path}`
   let currentPathname = ssr.path
@@ -722,7 +724,16 @@ async function mountEditorHost({ client, ssr, editorHostCode, sessionStorageMap 
     'ocs-conflict-message': makeElement('ocs-conflict-message'),
     'ocs-conflict-save-copy-btn': makeElement('ocs-conflict-save-copy-btn'),
     'ocs-conflict-cancel-btn': makeElement('ocs-conflict-cancel-btn'),
-    'ocs-editor-frame': makeElement('ocs-editor-frame', { contentWindow: mockFrameWindow }),
+    'ocs-size-modal': makeElement('ocs-size-modal', { hidden: !ssr.deferredSrc }),
+    'ocs-size-title': makeElement('ocs-size-title', { textContent: 'Large CAD drawing' }),
+    'ocs-size-message': makeElement('ocs-size-message'),
+    'ocs-size-continue-btn': makeElement('ocs-size-continue-btn'),
+    'ocs-size-cancel-link': makeElement('ocs-size-cancel-link'),
+    'ocs-editor-frame': makeElement('ocs-editor-frame', {
+      contentWindow: mockFrameWindow,
+      src: ssr.deferredSrc ? '' : ssr.dataset.frameUrl || '',
+      dataset: ssr.deferredSrc ? { deferredSrc: '1' } : {},
+    }),
   }
 
   const locationObj = {
@@ -757,6 +768,7 @@ async function mountEditorHost({ client, ssr, editorHostCode, sessionStorageMap 
   let VmUint8Array = Uint8Array
   const wrappedFetch = async (input, init = {}) => {
     const targetUrl = typeof input === 'string' ? input : input?.url
+    fetchHistory.push({ url: String(targetUrl), method: init?.method || 'GET' })
     if (init && init.keepalive) {
       keepaliveRequests.push({ url: String(targetUrl), method: init.method, body: init.body })
     }
@@ -903,6 +915,26 @@ async function mountEditorHost({ client, ssr, editorHostCode, sessionStorageMap 
     return prevented || evt.returnValue === ''
   }
 
+  function dispatchWindowKeyDown(evtInit = {}) {
+    let prevented = false
+    const evt = {
+      type: 'keydown',
+      key: '',
+      ctrlKey: false,
+      metaKey: false,
+      altKey: false,
+      shiftKey: false,
+      ...evtInit,
+      preventDefault() {
+        prevented = true
+      },
+    }
+    for (const fn of Array.from(winListeners.get('keydown') || [])) {
+      fn(evt)
+    }
+    return prevented
+  }
+
   async function triggerPageHide() {
     for (const fn of Array.from(winListeners.get('pagehide') || [])) {
       fn({ type: 'pagehide', persisted: false })
@@ -929,8 +961,10 @@ async function mountEditorHost({ client, ssr, editorHostCode, sessionStorageMap 
     locationObj,
     outboundMessages,
     keepaliveRequests,
+    fetchHistory,
     dispatchFromFrame,
     checkBeforeUnloadBlocked,
+    dispatchWindowKeyDown,
     triggerPageHide,
     triggerPageShow,
     destroy,
@@ -962,6 +996,7 @@ async function main() {
   let ed2Tab = null
   let dwgTab = null
   let gTab = null
+  let hTab = null
   const createdCopiesToDelete = []
 
   try {
@@ -1173,6 +1208,20 @@ async function main() {
       'Canceled 412 ack'
     )
     assert.equal(cancelAck.ok, false)
+    tab1.dispatchFromFrame({
+      type: 'ocs:error',
+      code: 'host_save_failed',
+      message: cancelAck.error || 'Host save failed',
+    })
+    assert.equal(
+      tab1.els['ocs-host-error'].hidden,
+      true,
+      'host_save_failed echo must NOT open #ocs-host-error overlay (Opus B1)'
+    )
+    assert.equal(
+      tab1.els['ocs-status'].textContent,
+      'Save canceled — conflict unresolved'
+    )
     assert.equal(tab1.els['ocs-conflict-modal'].hidden, true)
     assert.equal(tab1.checkBeforeUnloadBlocked(), true, 'Keep editing must keep dirty state')
 
@@ -1193,7 +1242,14 @@ async function main() {
     await mutPut2.arrayBuffer()
     assert.notEqual(mutPut2.headers.get('etag'), postSaveMeta.etag, 'Out-of-band same-size PUT must rotate ETag')
 
-    await tab1.els['ocs-save-btn'].click()
+    const prevReqSavesBeforeRetry = tab1.outboundMessages.filter((m) => m.type === 'ocs:request-save').length
+    const retryCtrlSPrevented = tab1.dispatchWindowKeyDown({ key: 's', ctrlKey: true })
+    assert.equal(retryCtrlSPrevented, true, 'Expected outer Ctrl+S to prevent browser Save Page dialog')
+    assert.equal(
+      tab1.outboundMessages.filter((m) => m.type === 'ocs:request-save').length,
+      prevReqSavesBeforeRetry + 1,
+      'Outer Ctrl+S must still trigger ocs:request-save after Keep editing + host_save_failed (Opus B1)'
+    )
     tab1.dispatchFromFrame({
       type: 'ocs:save',
       saveId: 'save-conflict-copy',
@@ -1412,16 +1468,65 @@ async function main() {
     gTab = null
     pass('Test G: bfcache pagehide/pageshow recovery and contended copy-only fallback passed')
 
+    // Test H: Large-drawing warning gate + deferred iframe load + outer Ctrl+S shortcut isolation
+    const baseHSsr = await adminClient.getEditorSsr(dxfId)
+    const hSsr = {
+      ...baseHSsr,
+      deferredSrc: true,
+      dataset: { ...baseHSsr.dataset, warnSizeBytes: '1024' },
+    }
+    hTab = await mountEditorHost({
+      client: adminClient,
+      ssr: hSsr,
+      editorHostCode,
+      sessionStorageMap: new Map(),
+    })
+    assert.equal(hTab.els['ocs-size-modal'].hidden, false, 'Large-file warning modal must start visible')
+    assert.equal(hTab.els['ocs-editor-frame'].src, '', 'Iframe src must stay deferred until user confirms')
+    assert.equal(hTab.fetchHistory.length, 0, 'Must not acquire lock or download WebDAV before confirmation')
+    assert.match(hTab.els['ocs-size-message'].textContent, /\bKB\b|\bMB\b/)
+
+    await hTab.els['ocs-size-continue-btn'].click()
+    assert.equal(hTab.els['ocs-size-modal'].hidden, true, 'Large-file warning modal must hide on Open drawing')
+    assert.equal(
+      hTab.els['ocs-editor-frame'].src,
+      hSsr.dataset.frameUrl,
+      'Iframe src must load frameUrl after user confirms'
+    )
+
+    hTab.dispatchFromFrame({ type: 'ocs:ready', version: '2026.45' })
+    const hOpenMsg = await waitFor(
+      () => hTab.outboundMessages.find((m) => m.type === 'ocs:open'),
+      'Test H ocs:open after large-file confirm'
+    )
+    assert.equal(hOpenMsg.buffer.byteLength, Number(baseHSsr.dataset.fileSize))
+    hTab.dispatchFromFrame({ type: 'ocs:loaded', name: hOpenMsg.name, readOnly: false })
+    assert.equal(hTab.els['ocs-status'].textContent, 'Ready')
+    assert(hTab.els['ocs-editor-frame'].focusCalled >= 1, 'Expected iframe focus() after ocs:loaded')
+
+    const preventedCtrlS = hTab.dispatchWindowKeyDown({ key: 's', ctrlKey: true })
+    assert.equal(preventedCtrlS, true, 'Expected outer Ctrl+S to prevent browser Save Page dialog')
+    assert(
+      hTab.outboundMessages.some((m) => m.type === 'ocs:request-save'),
+      'Expected outer Ctrl+S to forward ocs:request-save to frame'
+    )
+    await hTab.triggerPageHide()
+    hTab.destroy()
+    hTab = null
+    pass('Test H: large-drawing warning gate, deferred iframe load, and Ctrl+S shortcut isolation passed')
+
     console.log('ALL FRONTEND HOST LIVE INTEGRATION TESTS PASSED')
   } finally {
     await tab1?.triggerPageHide().catch(() => {})
     await dwgTab?.triggerPageHide().catch(() => {})
     await gTab?.triggerPageHide().catch(() => {})
+    await hTab?.triggerPageHide().catch(() => {})
     tab1?.destroy()
     tab2?.destroy()
     ed2Tab?.destroy()
     dwgTab?.destroy()
     gTab?.destroy()
+    hTab?.destroy()
     // Restore original CAD/viewport_associations.dxf bytes and delete temporary copy artifacts
     await adminClient
       .davFetch(dxfMeta.davPath, {

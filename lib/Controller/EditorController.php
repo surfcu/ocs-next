@@ -26,6 +26,7 @@ use OCP\Files\NotEnoughSpaceException;
 use OCP\Files\NotFoundException;
 use OCP\Files\NotPermittedException;
 use OCP\Files\StorageNotAvailableException;
+use OCP\IConfig;
 use OCP\IRequest;
 use OCP\IURLGenerator;
 use OCP\IUserSession;
@@ -39,6 +40,7 @@ class EditorController extends Controller {
     ];
 
     private const ALLOWED_EXTENSIONS = ['dwg', 'dxf'];
+    private const DEFAULT_LARGE_FILE_WARN_BYTES = 20_971_520;
 
     public function __construct(
         IRequest $request,
@@ -46,6 +48,7 @@ class EditorController extends Controller {
         private IUserSession $userSession,
         private IURLGenerator $urlGenerator,
         private LockService $lockService,
+        private IConfig $config,
     ) {
         parent::__construct(Application::APP_ID, $request);
     }
@@ -137,6 +140,17 @@ class EditorController extends Controller {
         $lockedByOther = ($activeLock !== null && $activeLock['holderUid'] !== $user->getUID());
         $lockedBy = $lockedByOther ? ($activeLock['holderDisplayName'] ?: $activeLock['holderUid']) : '';
 
+        $fileSize = max(0, (int)$file->getSize());
+        $rawWarnBytes = trim((string)$this->config->getAppValue(
+            Application::APP_ID,
+            'large_file_warn_bytes',
+            (string)self::DEFAULT_LARGE_FILE_WARN_BYTES
+        ));
+        $warnSizeBytes = (is_numeric($rawWarnBytes) && (int)$rawWarnBytes >= 0)
+            ? (int)$rawWarnBytes
+            : self::DEFAULT_LARGE_FILE_WARN_BYTES;
+        $requiresSizeConfirm = ($warnSizeBytes > 0 && $fileSize >= $warnSizeBytes);
+
         Util::addScript(Application::APP_ID, 'editor-host');
 
         $frameParams = ['embed' => '1'];
@@ -155,6 +169,9 @@ class EditorController extends Controller {
                 'canWrite' => $canWrite,
                 'viewOnly' => (!$canWrite || $lockedByOther),
                 'lockedBy' => $lockedBy,
+                'fileSize' => $fileSize,
+                'warnSizeBytes' => $warnSizeBytes,
+                'requiresSizeConfirm' => $requiresSizeConfirm,
                 'frameUrl' => $this->urlGenerator->linkToRoute(Application::APP_ID . '.editor.frame', $frameParams),
                 'backToFilesUrl' => $backToFilesUrl,
             ],

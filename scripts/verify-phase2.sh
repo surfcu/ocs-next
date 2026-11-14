@@ -440,4 +440,26 @@ OCS_NC_URL="${BASE_URL}" OCS_NC_USER="${NC_USER}" OCS_NC_PASS="${NC_PASS}" \
     OCS_EDITOR2_USER="${EDITOR2_USER}" OCS_EDITOR2_PASS="${EDITOR2_PASS}" \
     "${NODE_BIN}" "${ROOT_DIR}/scripts/verify-frontend-host.mjs"
 
+echo "=== 7. Checking *D dimension block fixtures and large_file_warn_bytes SSR config ==="
+"${NODE_BIN}" "${ROOT_DIR}/scripts/verify-dim-blocks.mjs"
+
+restore_warn_threshold() {
+    docker exec "${CONTAINER_NAME}" php occ config:app:delete opencadstudio large_file_warn_bytes >/dev/null 2>&1 || true
+}
+trap 'restore_warn_threshold; rm -rf "${TMP_DIR}"' EXIT
+
+docker exec "${CONTAINER_NAME}" php occ config:app:set opencadstudio large_file_warn_bytes --value="1024" >/dev/null
+curl -sS -b "${ADMIN_JAR}" "${BASE_URL}/index.php/apps/opencadstudio/edit/${DXF_ID}" -o "${TMP_DIR}/edit_warn.html"
+grep -q 'data-warn-size-bytes="1024"' "${TMP_DIR}/edit_warn.html" || fail "Expected data-warn-size-bytes=\"1024\" when app config set"
+grep -q 'data-deferred-src="1"' "${TMP_DIR}/edit_warn.html" || fail "Expected data-deferred-src=\"1\" on iframe above warn threshold"
+if grep -q 'id="ocs-size-modal"[^>]*hidden' "${TMP_DIR}/edit_warn.html"; then
+    fail "Expected #ocs-size-modal without hidden when above warn threshold"
+fi
+restore_warn_threshold
+
+curl -sS -b "${ADMIN_JAR}" "${BASE_URL}/index.php/apps/opencadstudio/edit/${DXF_ID}" -o "${TMP_DIR}/edit_default.html"
+grep -q 'data-warn-size-bytes="20971520"' "${TMP_DIR}/edit_default.html" || fail "Expected default data-warn-size-bytes=\"20971520\""
+grep -q 'id="ocs-size-modal"[^>]*hidden' "${TMP_DIR}/edit_default.html" || fail "Expected #ocs-size-modal hidden under default threshold"
+pass "large_file_warn_bytes SSR config toggles warning gate and deferred iframe cleanly"
+
 echo "ALL PHASE 2 CLI CHECKS PASSED"

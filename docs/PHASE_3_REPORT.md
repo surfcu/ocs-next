@@ -1,0 +1,88 @@
+# Phase 3 Report — Hardening & Upstream Collaboration
+
+**Target Baseline:** `HakanSeven12/OpenCADStudio` `v2026.45` (`fb0a667e269b6c924233ecd450a11dd7cba40eea`, `workerVersion: dc6a2c200308`)  
+**Nextcloud Container Tested:** `ocs-nc-dev` (`nextcloud:31-apache`, Nextcloud `31.0.14.1`)  
+**Date Completed (In-Repo Hardening):** 2026-11-14
+
+---
+
+## 1. Large-Drawing (`20–50 MiB+`) Profiling Findings
+
+Measured directly against the bundled WASM worker (`public/wasm/worker_pkg/ocs_web_worker.js` + `ocs_web_worker_bg.wasm`) using [profile-large-dxf.mjs](file:///home/surfcu/ocs-next/scripts/profile-large-dxf.mjs), instantiating a cold `WebAssembly.Memory` (`6.31 MiB` initial) per case and parsing in strict mode (`recovery_mode = false`, verifying `PROTOCOL_VERSION = 5` `Ok` prefix `050000000000`):
+
+| Case | Input Size | Entities | Parse + Serialize (Worker) | Bincode Payload | Worker WASM Linear Memory |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `fixture:viewport_associations.dxf` | `0.01 MiB` | — | `67.3 ms` | `0.05 MiB` | `6.31 -> 6.56 MiB (+0.25 MiB)` |
+| `fixture:page-setups-metric.dxf` | `0.13 MiB` | — | `11.7 ms` | `0.13 MiB` | `6.31 -> 7.63 MiB (+1.31 MiB)` |
+| `fixture:page-setups-metric.dwg` | `0.04 MiB` | — | `50.8 ms` | `0.10 MiB` | `6.31 -> 8.00 MiB (+1.69 MiB)` |
+| `fixture:embedded-image-print.dxf` | `0.05 MiB` | — | `4.7 ms` | `0.08 MiB` | `6.31 -> 6.88 MiB (+0.56 MiB)` |
+| `synthetic:20MiB` (`AC1027`) | `20.00 MiB` (`20,971,565` B) | `158,154` | **`1,368.6 ms`** | `39.48 MiB` (`41,398,594` B) | **`6.31 -> 221.75 MiB (+215.44 MiB)`** |
+| `synthetic:50MiB` (`AC1027`) | `50.00 MiB` (`52,428,876` B) | `394,849` | **`3,683.2 ms`** | `98.40 MiB` (`103,175,943` B) | **`6.31 -> 511.19 MiB (+504.88 MiB)`** |
+
+### Per-Stage Worker Breakdown (Synthetic Stress Cases)
+- **`synthetic:20MiB`:** `copy input`: `66.09 ms`, `parse document`: `1,124.84 ms`, `serialize document`: `177.20 ms`, `copy output`: `0.09 ms`, `sha256_document`: `50.6 ms`.
+- **`synthetic:50MiB`:** `copy input`: `109.39 ms`, `parse document`: `2,817.54 ms`, `serialize document`: `755.90 ms`, `copy output`: `0.10 ms`, `sha256_document`: `123.6 ms`.
+
+> **Key Architectural Takeaway:** An uncompressed `50 MiB` ASCII DXF expands by ~`2x` into a `98.40 MiB` bincode transfer payload and grows the worker WASM heap alone to `511.19 MiB`—before the main `OpenCADStudio` WASM instance deserializes the document and uploads WebGPU vertex/text buffers. Gating transfer and iframe WASM initialization behind a configurable warning threshold prevents unintended mobile/low-RAM tab crashes.
+
+---
+
+## 2. Configurable File-Size Warning Gate & Dynamic Open Watchdog
+
+Implemented across [EditorController.php](file:///home/surfcu/ocs-next/lib/Controller/EditorController.php), [editor.php](file:///home/surfcu/ocs-next/templates/editor.php), [editor.css](file:///home/surfcu/ocs-next/css/editor.css), and [editor-host.js](file:///home/surfcu/ocs-next/src/editor-host.js) (compiled to [js/editor-host.js](file:///home/surfcu/ocs-next/js/editor-host.js), `94.93 kB` / `34.09 kB` gzip):
+
+1. **Admin-Configurable Threshold (`IConfig`):**
+   - App config key: `opencadstudio` / `large_file_warn_bytes` (default `20971520` B = `20 MiB`; `0` disables the prompt; invalid/non-numeric values fall back to `20971520`).
+   - Adjust at runtime via `php occ config:app:set opencadstudio large_file_warn_bytes --value="<bytes>"`.
+2. **Zero-Transfer Gate Before Confirmation:**
+   - When `fileSize >= warnSizeBytes`, [editor.php](file:///home/surfcu/ocs-next/templates/editor.php) omits `src` on `<iframe id="ocs-editor-frame">` (`data-deferred-src="1"`), renders `#ocs-size-modal` visibly, and [editor-host.js](file:///home/surfcu/ocs-next/src/editor-host.js) pauses before starting WebDAV `GET`, edit-lock `POST /lock/.../acquire`, or the `86.6 MiB` iframe WASM download until the user clicks **Open drawing** (`#ocs-size-continue-btn`). Clicking **← Back to Files** exits without touching locks or downloading bytes.
+3. **Dynamic Open Watchdog (`armOpenWatchdog`):**
+   - Scales open/parse timeout with drawing size: `clamp(30000, 30000 + ceil(sizeMiB) * 1500, 180000)` ms (e.g., `60 s` for `20 MiB`, `105 s` for `50 MiB`, capped at `180 s`), avoiding false `load_timeout` errors on multi-ten-megabyte drawings.
+
+---
+
+## 3. Keyboard Shortcut Isolation & Focus Management
+
+Verified in [editor-host.js](file:///home/surfcu/ocs-next/src/editor-host.js) and Test H2 of [verify-frontend-host.mjs](file:///home/surfcu/ocs-next/scripts/verify-frontend-host.mjs):
+
+| Shortcut / Context | Target Behavior | Implementation & Verification |
+| :--- | :--- | :--- |
+| Canvas CAD shortcuts (`Esc`, `Del`, `F3`, `F8`, `Ctrl+Z`, `Ctrl+Y`, `Ctrl+S` inside iframe) | Routed directly to `iced`/`wgpu` `<canvas>` without outer Nextcloud capture | Outer host calls `frame?.focus?.()` on `ocs:loaded` (when no error/conflict/size modal is visible) and after toolbar **Save** click |
+| `Ctrl+S` / `Cmd+S` when focus is on outer Nextcloud toolbar (`#ocs-save-as-copy`, `#ocs-toolbar`) | Suppresses browser "Save Webpage As HTML" dialog and triggers Nextcloud save (`ocs:request-save`) | Outer `window.addEventListener('keydown')` calls `e.preventDefault()` on Ctrl/Cmd+S, ignores when a modal is open or session is read-only, invokes `requestSaveFromFrame()`, and refocuses `frame` (verified by Test H2) |
+| Modal `Esc` (`#ocs-conflict-modal`) | Dismisses conflict prompt without saving | Verified in Test E |
+
+*(Manual interactive cross-browser keyboard/WebGL2 click-through in Chrome/Firefox remains part of ongoing dogfooding because headless sandbox cannot spawn GPU browser sessions directly.)*
+
+---
+
+## 4. Anonymous `*D` Block Root-Cause Audit & Upstream Collaboration
+
+- **Root-Cause Closure (`vendor/OpenCADStudio/src/modules/draw/modify/explode.rs`):**
+  - `viewport_associations.dxf` (`16 -> 59` entities): All `7` `DIMENSION` entities (`201..207`) reference an omitted `*D0` block; `bake_dimension_blocks` intentionally synthesizes `*D0`–`*D6` (`6` entities each = `42`), cutting `ezdxf` `recover` fixes from `7 -> 2` and preserving idempotency (`59 -> 59`). Not a bug.
+  - `page-setups-metric.dxf` (`38 -> 18` entities): `*D1` (`1ED`) and `*D2` (`207`) have zero `DIMENSION`, `INSERT`, or `AcDbDimObjectContextData` references; `drop_detached_dimension_blocks` intentionally purges unreferenced anonymous `*D` blocks while keeping referenced `*D3` (`22C`). Not a bug.
+- **New Minimal Repro + Upstream Draft:**
+  - Created [repro-shared-dim-block.dxf](file:///home/surfcu/ocs-next/tests/fixtures/repro-shared-dim-block.dxf) (`2,927` B) reproducing shared existing `*D0` block references across two `DIMENSION` entities (`201` and `202`), verified by [verify-dim-blocks.mjs](file:///home/surfcu/ocs-next/scripts/verify-dim-blocks.mjs) and documented in [UPSTREAM_ISSUES.md](file:///home/surfcu/ocs-next/docs/UPSTREAM_ISSUES.md).
+- **Release-Bump Runbook:**
+  - Documented repeatable `OCS_REF` upgrade, patch rebase, `PROTOCOL_VERSION` check, SRI/asset-manifest verification, and rollback steps in [RELEASE_BUMP_RUNBOOK.md](file:///home/surfcu/ocs-next/docs/RELEASE_BUMP_RUNBOOK.md).
+
+---
+
+## 5. Verification Results (After Final Edits)
+
+- **JS Production Build (`node scripts/build-js.mjs`):** Exited `0` (`js/editor-host.js` `94.93 kB`, `js/files-action.js` `156.57 kB`, `js/frame-boot.js` `6.64 kB`).
+- **Large-DXF Worker Profiler (`node scripts/profile-large-dxf.mjs`):** Exited `0`; all 4 fixtures + synthetic `20 MiB` (`158,154` entities) and `50 MiB` (`394,849` entities) DXFs returned strict protocol v5 `Ok` prefix `050000000000`.
+- **Fixture & `*D` Structural Verifier (`node scripts/verify-dim-blocks.mjs`):** Exited `0` (`ALL DIMENSION BLOCK & FIXTURE CHECKS PASSED`).
+- **Full Live Nextcloud Integration Suite (`./scripts/verify-phase2.sh`):** Exited `0`:
+  - `ALL PHASE 1 CLI CHECKS PASSED`
+  - `ALL FRONTEND HOST LIVE INTEGRATION TESTS PASSED` (Tests A–G + Test H large-file warning gate, deferred iframe load, and `Ctrl+S` isolation)
+  - `ALL DIMENSION BLOCK & FIXTURE CHECKS PASSED`
+  - `ALL PHASE 2 CLI CHECKS PASSED` (including `large_file_warn_bytes` `1024` / default `20971520` live SSR checks)
+- **Upstream Submodule Integrity:** `git -C vendor/OpenCADStudio apply --check --reverse ../../patches/0001-web-embed-bridge.patch` exited `0`; `vendor/OpenCADStudio/` has zero unpatched edits.
+
+---
+
+## 6. Remaining External Phase 3 Gates (Before Phase 4)
+
+1. **External Desktop CAD `.dwg` `AUDIT` / `RECOVER` Matrix ([ROUNDTRIP_LOG.md §2](file:///home/surfcu/ocs-next/docs/ROUNDTRIP_LOG.md)):** Run AutoCAD / BricsCAD / ODA checks across `R14`–`R2018` `.dwg` exports (`0` errors) before considering lifting the `.dwg` **Save as copy** invariant.
+2. **Submit Upstream GitHub Issue & `?embed=1` Bridge PR:** File [UPSTREAM_ISSUES.md §2](file:///home/surfcu/ocs-next/docs/UPSTREAM_ISSUES.md) and [0001-web-embed-bridge.patch](file:///home/surfcu/ocs-next/patches/0001-web-embed-bridge.patch) against `HakanSeven12/OpenCADStudio`.
+3. **Multi-Week Real-Drawing Dogfooding & Optional Relative Asset Hook:** Complete 1 month of interactive real-drawing usage and evaluate whether sibling XREF/`.shx`/`.ctb` resolution (`ocs:fetch-relative`) is warranted.

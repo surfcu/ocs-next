@@ -100,14 +100,14 @@ Edits write back to Nextcloud safely: never over a file changed concurrently, an
 ## Phase 3: Hardening & Upstream Collaboration
 Dogfood on real drawings for several weeks and contribute back upstream. Decides whether to publish publicly.
 
-- [ ] Maintain a round-trip test log: file, DWG version (R14–R2018), entity types, `AUDIT` result, and visual fidelity
-- [ ] File minimal reproducible DWG/DXF round-trip bug reports upstream
-- [ ] Submit the `?embed=1` `postMessage` bridge upstream if still maintained in `patches/`
-- [ ] Document the release bump runbook: update pinned `OCS_REF` tag, run `./spike/build-ocs-wasm.sh`, re-run round-trip `AUDIT` suite
-- [ ] Profile memory/load time on large drawings (20–50 MB+) and add a configurable file-size warning prompt before transfer
+- [ ] Maintain a round-trip test log: file, DWG version (R14–R2018), entity types, `AUDIT` result, and visual fidelity *(automated fixture + 20/50 MiB DXF stress log started in [ROUNDTRIP_LOG.md](ROUNDTRIP_LOG.md); external AutoCAD/BricsCAD/ODA `.dwg` `AUDIT`/`RECOVER` matrix pending)*
+- [ ] File minimal reproducible DWG/DXF round-trip bug reports upstream *(`*D` behavior investigated; minimal repro [repro-shared-dim-block.dxf](../tests/fixtures/repro-shared-dim-block.dxf) and draft [UPSTREAM_ISSUES.md](UPSTREAM_ISSUES.md) ready to file on GitHub)*
+- [ ] Submit the `?embed=1` `postMessage` bridge upstream if still maintained in `patches/` *(stable in `patches/0001-web-embed-bridge.patch` on `v2026.45`)*
+- [x] Document the release bump runbook: update pinned `OCS_REF` tag, run `./spike/build-ocs-wasm.sh`, re-run round-trip `AUDIT` suite *(see [RELEASE_BUMP_RUNBOOK.md](RELEASE_BUMP_RUNBOOK.md))*
+- [x] Profile memory/load time on large drawings (20–50 MB+) and add a configurable file-size warning prompt before transfer *(see [PHASE_3_REPORT.md](PHASE_3_REPORT.md), `scripts/profile-large-dxf.mjs`, and `large_file_warn_bytes` `20 MiB` default warning gate)*
 - [ ] Explore resolving sibling XREFs and custom `.shx`/`.ctb` files in the same Nextcloud folder via optional `ocs:fetch-relative` host bridge messages
 
-**Exit gate:** One month of real-world usage with zero damaged drawings, and the bridge merged upstream or stable as a <150-line patch.
+**Exit gate:** One month of real-world usage with zero damaged drawings, external desktop CAD `.dwg` `AUDIT`/`RECOVER` pass across R14–R2018, and the bridge merged upstream or stable as a <150-line patch.
 
 ---
 

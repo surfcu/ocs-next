@@ -29,6 +29,13 @@ function extractExtension(name) {
   return dot === -1 ? '' : name.slice(dot + 1).toLowerCase()
 }
 
+function formatByteSize(bytes) {
+  const n = Number(bytes) || 0
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`
+  if (n >= 1024) return `${Math.round(n / 1024)} KB`
+  return `${n} B`
+}
+
 function unescapeXmlEntities(value) {
   return value
     .replace(/&quot;/g, '"')
@@ -113,6 +120,15 @@ document.addEventListener('DOMContentLoaded', () => {
   const userId = root.dataset.userId || ''
   const canWrite = root.dataset.canWrite === '1'
   const viewOnly = root.dataset.viewOnly !== '0'
+  const initialFileSize = Math.max(0, Number(root.dataset.fileSize || 0) || 0)
+  const rawWarnSize = root.dataset.warnSizeBytes
+  const warnSizeBytes =
+    rawWarnSize !== undefined &&
+    rawWarnSize !== '' &&
+    Number.isFinite(Number(rawWarnSize)) &&
+    Number(rawWarnSize) >= 0
+      ? Number(rawWarnSize)
+      : 20971520
   let lockedBy = root.dataset.lockedBy || ''
   let effectiveReadOnly = viewOnly || !canWrite || Boolean(lockedBy)
   const expectedExt = extractExtension(originalFileName)
@@ -152,6 +168,10 @@ document.addEventListener('DOMContentLoaded', () => {
   const conflictMessageEl = document.getElementById('ocs-conflict-message')
   const conflictSaveCopyBtn = document.getElementById('ocs-conflict-save-copy-btn')
   const conflictCancelBtn = document.getElementById('ocs-conflict-cancel-btn')
+
+  const sizeModal = document.getElementById('ocs-size-modal')
+  const sizeMessageEl = document.getElementById('ocs-size-message')
+  const sizeContinueBtn = document.getElementById('ocs-size-continue-btn')
 
   let currentEtag = null
   let currentSize = null
@@ -284,6 +304,11 @@ document.addEventListener('DOMContentLoaded', () => {
 
   function armOpenWatchdog() {
     clearOpenWatchdog()
+    const sizeBytes = Math.max(currentSize || 0, initialFileSize)
+    const timeoutMs = Math.min(
+      180000,
+      Math.max(30000, 30000 + Math.ceil(sizeBytes / (1024 * 1024)) * 1500)
+    )
     openWatchdog = window.setTimeout(() => {
       if (hostErrorEl?.hidden) {
         showHostError({
@@ -293,10 +318,8 @@ document.addEventListener('DOMContentLoaded', () => {
           canRetry: true,
         })
       }
-    }, 30000)
+    }, timeoutMs)
   }
-
-  resetReadyWatchdog()
 
   if (retryBtn) {
     retryBtn.addEventListener('click', () => {
@@ -817,6 +840,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   async function executeSerializedSave(buffer, saveIds) {
     if (effectiveReadOnly) {
+      if (statusEl) statusEl.textContent = 'View-only — edits cannot be saved'
       finishSaveIds(saveIds, false, { error: 'Read-only session' })
       return
     }
@@ -978,6 +1002,13 @@ document.addEventListener('DOMContentLoaded', () => {
             statusEl.textContent = 'Ready'
           }
         }
+        if (
+          (!hostErrorEl || hostErrorEl.hidden) &&
+          (!conflictModal || conflictModal.hidden) &&
+          (!sizeModal || sizeModal.hidden)
+        ) {
+          frame?.focus?.()
+        }
         break
       case 'ocs:dirty':
         if (effectiveReadOnly) {
@@ -991,6 +1022,7 @@ document.addEventListener('DOMContentLoaded', () => {
       case 'ocs:save': {
         requestSaveInFlight = false
         if (effectiveReadOnly) {
+          if (statusEl) statusEl.textContent = 'View-only — edits cannot be saved'
           postToFrame('ocs:saved', { ok: false, saveId: data.saveId, error: 'Read-only session' })
           break
         }
@@ -1019,6 +1051,18 @@ document.addEventListener('DOMContentLoaded', () => {
           if (statusEl) statusEl.textContent = 'View-only (saving disabled)'
           break
         }
+        if (code === 'host_save_failed') {
+          if (
+            statusEl &&
+            (!statusEl.textContent ||
+              statusEl.textContent === 'Saving…' ||
+              statusEl.textContent === 'Saved' ||
+              statusEl.textContent === 'Ready')
+          ) {
+            statusEl.textContent = `Save failed: ${msg}`
+          }
+          break
+        }
         clearReadyWatchdog()
         clearOpenWatchdog()
         const title = ERROR_TITLES[code] || 'Editor error'
@@ -1041,8 +1085,24 @@ document.addEventListener('DOMContentLoaded', () => {
   if (saveBtn) {
     saveBtn.addEventListener('click', () => {
       requestSaveFromFrame()
+      frame?.focus?.()
     })
   }
+
+  window.addEventListener('keydown', (e) => {
+    const key = String(e?.key || '').toLowerCase()
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && key === 's') {
+      e.preventDefault()
+      const modalOpen =
+        (conflictModal && !conflictModal.hidden) ||
+        (sizeModal && !sizeModal.hidden) ||
+        (hostErrorEl && !hostErrorEl.hidden)
+      if (!modalOpen && !effectiveReadOnly && loaded) {
+        requestSaveFromFrame()
+        frame?.focus?.()
+      }
+    }
+  })
 
   window.addEventListener('beforeunload', (e) => {
     if (!effectiveReadOnly && (isDirty || saveQueueRunning || requestSaveInFlight)) {
@@ -1056,6 +1116,45 @@ document.addEventListener('DOMContentLoaded', () => {
     handlePageShow(event)
   })
 
-  acquireInitialLock()
-  fetchDrawing()
+  let loadStarted = false
+  function startEditorLoad() {
+    if (loadStarted) return
+    loadStarted = true
+    if (sizeModal) sizeModal.hidden = true
+    if (
+      frame &&
+      root.dataset.frameUrl &&
+      (!frame.src || frame.src === 'about:blank' || frame.dataset?.deferredSrc === '1')
+    ) {
+      if (frame.dataset) delete frame.dataset.deferredSrc
+      frame.src = root.dataset.frameUrl
+    }
+    if (statusEl) statusEl.textContent = 'Loading drawing…'
+    resetReadyWatchdog()
+    acquireInitialLock()
+    fetchDrawing()
+  }
+
+  if (warnSizeBytes > 0 && initialFileSize >= warnSizeBytes && sizeModal && sizeContinueBtn) {
+    const sizeLabel = formatByteSize(initialFileSize)
+    const warnLabel = formatByteSize(warnSizeBytes)
+    if (sizeMessageEl) {
+      sizeMessageEl.textContent = `This drawing is ${sizeLabel} (warning threshold: ${warnLabel}). Opening it will download and parse the entire file in browser WebAssembly memory, which may take several seconds and use significant RAM.`
+    }
+    if (statusEl) {
+      statusEl.textContent = `Large drawing (${sizeLabel}) — confirmation required`
+    }
+    sizeModal.hidden = false
+    sizeContinueBtn.focus()
+    sizeContinueBtn.addEventListener(
+      'click',
+      () => {
+        startEditorLoad()
+      },
+      { once: true }
+    )
+  } else {
+    if (sizeModal) sizeModal.hidden = true
+    startEditorLoad()
+  }
 })
