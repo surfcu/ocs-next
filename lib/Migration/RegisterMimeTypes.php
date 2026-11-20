@@ -52,11 +52,24 @@ class RegisterMimeTypes implements IRepairStep {
         $existing = [];
         if (is_file($path)) {
             $raw = file_get_contents($path);
-            if ($raw !== false) {
+            if ($raw === false) {
+                $output->warning(
+                    'Skipping automatic update of ' . basename($path)
+                    . ' because the existing file could not be read; merge config/mimetypemapping.sample.json manually if needed.'
+                );
+                return;
+            }
+            if (trim($raw) !== '') {
                 $decoded = json_decode($raw, true);
-                if (is_array($decoded)) {
-                    $existing = $decoded;
+                if (!is_array($decoded) || json_last_error() !== JSON_ERROR_NONE) {
+                    $output->warning(
+                        'Skipping automatic update of ' . basename($path)
+                        . ' because existing JSON could not be parsed (' . json_last_error_msg()
+                        . '); merge config/mimetypemapping.sample.json manually.'
+                    );
+                    return;
                 }
+                $existing = $decoded;
             }
         }
 

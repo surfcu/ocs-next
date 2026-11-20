@@ -60,8 +60,9 @@ Verified in [editor-host.js](file:///home/surfcu/ocs-next/src/editor-host.js) an
 - **Root-Cause Closure (`vendor/OpenCADStudio/src/modules/draw/modify/explode.rs`):**
   - `viewport_associations.dxf` (`16 -> 59` entities): All `7` `DIMENSION` entities (`201..207`) reference an omitted `*D0` block; `bake_dimension_blocks` intentionally synthesizes `*D0`–`*D6` (`6` entities each = `42`), cutting `ezdxf` `recover` fixes from `7 -> 2` and preserving idempotency (`59 -> 59`). Not a bug.
   - `page-setups-metric.dxf` (`38 -> 18` entities): `*D1` (`1ED`) and `*D2` (`207`) have zero `DIMENSION`, `INSERT`, or `AcDbDimObjectContextData` references; `drop_detached_dimension_blocks` intentionally purges unreferenced anonymous `*D` blocks while keeping referenced `*D3` (`22C`). Not a bug.
-- **New Minimal Repro + Upstream Draft:**
+- **New Minimal Repro + Upstream Submissions:**
   - Created [repro-shared-dim-block.dxf](file:///home/surfcu/ocs-next/tests/fixtures/repro-shared-dim-block.dxf) (`2,927` B) reproducing shared existing `*D0` block references across two `DIMENSION` entities (`201` and `202`), verified by [verify-dim-blocks.mjs](file:///home/surfcu/ocs-next/scripts/verify-dim-blocks.mjs) and documented in [UPSTREAM_ISSUES.md](file:///home/surfcu/ocs-next/docs/UPSTREAM_ISSUES.md).
+  - Filed upstream Issue [#3022](https://github.com/HakanSeven12/OpenCADStudio/issues/3022) and `?embed=1` Host Bridge PR [#3025](https://github.com/HakanSeven12/OpenCADStudio/pull/3025) (`surfcu:feat/web-embed-host-bridge`, commit `de1b3f4f7c7a8cd75abd6041bd3d59ec3f5f412c`) against `HakanSeven12/OpenCADStudio`.
 - **Release-Bump Runbook:**
   - Documented repeatable `OCS_REF` upgrade, patch rebase, `PROTOCOL_VERSION` check, SRI/asset-manifest verification, and rollback steps in [RELEASE_BUMP_RUNBOOK.md](file:///home/surfcu/ocs-next/docs/RELEASE_BUMP_RUNBOOK.md).
 
@@ -84,5 +85,5 @@ Verified in [editor-host.js](file:///home/surfcu/ocs-next/src/editor-host.js) an
 ## 6. Remaining External Phase 3 Gates (Before Phase 4)
 
 1. **External Desktop CAD `.dwg` `AUDIT` / `RECOVER` Matrix ([ROUNDTRIP_LOG.md §2](file:///home/surfcu/ocs-next/docs/ROUNDTRIP_LOG.md)):** Run AutoCAD / BricsCAD / ODA checks across `R14`–`R2018` `.dwg` exports (`0` errors) before considering lifting the `.dwg` **Save as copy** invariant.
-2. **Submit Upstream GitHub Issue & `?embed=1` Bridge PR:** File [UPSTREAM_ISSUES.md §2](file:///home/surfcu/ocs-next/docs/UPSTREAM_ISSUES.md) and [0001-web-embed-bridge.patch](file:///home/surfcu/ocs-next/patches/0001-web-embed-bridge.patch) against `HakanSeven12/OpenCADStudio`.
+2. **Track Upstream Review/Merge (Issue [#3022](https://github.com/HakanSeven12/OpenCADStudio/issues/3022) & PR [#3025](https://github.com/HakanSeven12/OpenCADStudio/pull/3025)):** Both Issue `#3022` and `?embed=1` Host Bridge PR `#3025` (`surfcu:feat/web-embed-host-bridge`, commit `de1b3f4f7c7a8cd75abd6041bd3d59ec3f5f412c`) are submitted against `HakanSeven12/OpenCADStudio` and awaiting maintainer review/merge; keep [0001-web-embed-bridge.patch](file:///home/surfcu/ocs-next/patches/0001-web-embed-bridge.patch) applied to pinned `v2026.45` until the next `OCS_REF` bump via [RELEASE_BUMP_RUNBOOK.md](file:///home/surfcu/ocs-next/docs/RELEASE_BUMP_RUNBOOK.md).
 3. **Multi-Week Real-Drawing Dogfooding & Optional Relative Asset Hook:** Complete 1 month of interactive real-drawing usage and evaluate whether sibling XREF/`.shx`/`.ctb` resolution (`ocs:fetch-relative`) is warranted.

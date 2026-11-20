@@ -2,7 +2,7 @@
 
 A thin, self-hosted Nextcloud integration (`opencadstudio`) that opens `.dwg` and `.dxf` files from **Nextcloud Files** inside a bundled WebAssembly build of [Open CAD Studio](https://github.com/HakanSeven12/OpenCADStudio) and writes edits back over WebDAV as new file versions—with **no server-side CAD converter or daemon**.
 
-> **Status:** **Phase 2 (Safe Save-Back & Locking) complete** — entering **Phase 3 (Hardening & Upstream Collaboration)**. Editable `.dxf` sessions save in-place over WebDAV with mandatory `If-Match` ETag checks, conflict prompts (`412` -> Save as copy + session target adoption), `900 s` TTL file locks (`180 s` heartbeat), `+ New -> New DXF drawing`, and `files_versions` recovery; `.dwg` opens keep **Save as copy** locked until Phase 3 desktop CAD `AUDIT`/`RECOVER` gates pass. Always keep backups of production drawings.
+> **Status:** **Phase 3 in-repo hardening complete** (external desktop `.dwg` `AUDIT`/`RECOVER` matrix & 1-month dogfooding gates remain before Phase 4). Editable `.dxf` sessions save in-place over WebDAV with mandatory `If-Match` ETag + pre-`PUT` size/checksum/lock verification, conflict prompts (`412`/`423` -> Save as copy + session target adoption), `900 s` TTL collaborative locks (`180 s` heartbeat, `ocs_file_locks` coordinates Open CAD Studio sessions while WebDAV `If-Match` + `files_versions` protects against external WebDAV writes), `+ New -> New DXF drawing`, configurable large-drawing confirmation (`large_file_warn_bytes`), and `files_versions` recovery; `.dwg` opens keep **Save as copy** locked until Phase 3 desktop CAD `AUDIT`/`RECOVER` gates pass. Always keep backups of production drawings.
 
 ---
 
@@ -135,7 +135,7 @@ location ~ ^/(?:custom_apps|apps)/opencadstudio/public/wasm/(ocs-parse-worker\.j
     try_files $uri =404;
 }
 ```
-*(Ensure `/etc/nginx/mime.types` or your `http {}` block includes `application/wasm wasm;`, and keep Nextcloud's root PHP fallback for `.json` metadata untouched so `/apps/opencadstudio/meta/{name}` continues serving `locale-labels.json`, `discussions.json`, and `videos.json`.)*
+*(Ensure `/etc/nginx/mime.types` or your `http {}` block includes `application/wasm wasm;`, and keep Nextcloud's root PHP fallback for `.json` metadata untouched so `/apps/opencadstudio/meta/{name}` continues serving `locale-labels.json`, `discussions.json`, and `videos.json`. Because Nginx `add_header` inside a nested `location` block drops `add_header` security directives inherited from the parent `server {}` block, repeat Nextcloud's security headers inside those custom `location` blocks or use `more_set_headers`.)*
 
 ---
 

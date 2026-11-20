@@ -673,11 +673,18 @@ async function runTestBNewDxfAndWasmWorker(adminClient, adminToken) {
   }
 }
 
-async function mountEditorHost({ client, ssr, editorHostCode, sessionStorageMap }) {
+async function mountEditorHost({
+  client,
+  ssr,
+  editorHostCode,
+  sessionStorageMap,
+  broadcastChannelHub = null,
+}) {
   const docListeners = new Map()
   const winListeners = new Map()
   const intervals = new Set()
   const timeouts = new Set()
+  const openedBroadcastChannels = []
   const outboundMessages = []
   const keepaliveRequests = []
   const fetchHistory = []
@@ -768,7 +775,12 @@ async function mountEditorHost({ client, ssr, editorHostCode, sessionStorageMap 
   let VmUint8Array = Uint8Array
   const wrappedFetch = async (input, init = {}) => {
     const targetUrl = typeof input === 'string' ? input : input?.url
-    fetchHistory.push({ url: String(targetUrl), method: init?.method || 'GET' })
+    const reqMethod = (
+      init?.method ||
+      (typeof input === 'object' && input?.method) ||
+      'GET'
+    ).toUpperCase()
+    fetchHistory.push({ url: String(targetUrl), method: reqMethod })
     if (init && init.keepalive) {
       keepaliveRequests.push({ url: String(targetUrl), method: init.method, body: init.body })
     }
@@ -789,6 +801,15 @@ async function mountEditorHost({ client, ssr, editorHostCode, sessionStorageMap 
     return resp
   }
 
+  const TabBroadcastChannel = broadcastChannelHub
+    ? class extends broadcastChannelHub.MockBroadcastChannel {
+        constructor(name) {
+          super(name)
+          openedBroadcastChannels.push(this)
+        }
+      }
+    : undefined
+
   const fakeWin = {
     location: locationObj,
     history: fakeHistory,
@@ -798,6 +819,7 @@ async function mountEditorHost({ client, ssr, editorHostCode, sessionStorageMap 
     navigator: { userAgent: 'Mozilla/5.0' },
     btoa: globalThis.btoa,
     atob: globalThis.atob,
+    ...(TabBroadcastChannel ? { BroadcastChannel: TabBroadcastChannel } : {}),
     OC: { config: { modRewriteWorking: false }, requestToken: ssr.requestToken },
     fetch: wrappedFetch,
     addEventListener(type, fn) {
@@ -864,6 +886,7 @@ async function mountEditorHost({ client, ssr, editorHostCode, sessionStorageMap 
     FormData: globalThis.FormData,
     Blob: globalThis.Blob,
     AbortController: globalThis.AbortController,
+    ...(TabBroadcastChannel ? { BroadcastChannel: TabBroadcastChannel } : {}),
     console,
     setTimeout: fakeWin.setTimeout,
     clearTimeout: fakeWin.clearTimeout,
@@ -952,8 +975,10 @@ async function mountEditorHost({ client, ssr, editorHostCode, sessionStorageMap 
   function destroy() {
     for (const t of intervals) globalThis.clearInterval(t)
     for (const t of timeouts) globalThis.clearTimeout(t)
+    for (const ch of openedBroadcastChannels) ch.close()
     intervals.clear()
     timeouts.clear()
+    openedBroadcastChannels.length = 0
   }
 
   return {
@@ -971,10 +996,53 @@ async function mountEditorHost({ client, ssr, editorHostCode, sessionStorageMap 
   }
 }
 
+function makeBroadcastChannelHub() {
+  const channelsByName = new Map()
+  class MockBroadcastChannel {
+    constructor(name) {
+      this.name = String(name)
+      this._listeners = new Set()
+      this._closed = false
+      if (!channelsByName.has(this.name)) channelsByName.set(this.name, new Set())
+      channelsByName.get(this.name).add(this)
+    }
+
+    addEventListener(type, fn) {
+      if (type === 'message') this._listeners.add(fn)
+    }
+
+    removeEventListener(type, fn) {
+      if (type === 'message') this._listeners.delete(fn)
+    }
+
+    postMessage(data) {
+      if (this._closed) return
+      const peers = Array.from(channelsByName.get(this.name) || [])
+      for (const peer of peers) {
+        if (peer === this || peer._closed) continue
+        const cloned = structuredClone(data)
+        queueMicrotask(() => {
+          if (peer._closed) return
+          for (const fn of Array.from(peer._listeners)) {
+            fn({ type: 'message', data: cloned })
+          }
+        })
+      }
+    }
+
+    close() {
+      this._closed = true
+      channelsByName.get(this.name)?.delete(this)
+    }
+  }
+  return { MockBroadcastChannel }
+}
+
 async function main() {
   const editorHostCode = await readFile(resolve(ROOT_DIR, 'js/editor-host.js'), 'utf8')
   const origDxfBytes = await readFile(resolve(ROOT_DIR, 'tests/fixtures/viewport_associations.dxf'))
   const origDwgBytes = await readFile(resolve(ROOT_DIR, 'tests/fixtures/page-setups-metric.dwg'))
+  const bcHub = makeBroadcastChannelHub()
 
   const adminClient = new NcHttpClient(BASE_URL)
   const editor2Client = new NcHttpClient(BASE_URL)
@@ -1017,6 +1085,7 @@ async function main() {
       ssr: ssrTab1,
       editorHostCode,
       sessionStorageMap: tab1Storage,
+      broadcastChannelHub: bcHub,
     })
     tab1.dispatchFromFrame({ type: 'ocs:ready', version: '2026.45' })
 
@@ -1110,7 +1179,8 @@ async function main() {
     )
     pass('Test C: js/editor-host.js editable DXF save serialization, ETag update, and ocs:dirty invariant passed')
 
-    // Test D: Cross-user editor2 423 (no takeover) + same-user second tab 423 -> Take over editing
+    // Test D: Cross-user editor2 423 (no takeover), Duplicate-tab BroadcastChannel isolation,
+    // same-user second tab 423 -> Take over editing, and displaced-tab pre-PUT lock check
     const ssrEd2 = await editor2Client.getEditorSsr(dxfId)
     assert.equal(ssrEd2.dataset.viewOnly, '1')
     assert(ssrEd2.dataset.lockedBy.length > 0)
@@ -1119,6 +1189,7 @@ async function main() {
       ssr: ssrEd2,
       editorHostCode,
       sessionStorageMap: new Map(),
+      broadcastChannelHub: bcHub,
     })
     ed2Tab.dispatchFromFrame({ type: 'ocs:ready' })
     const openMsgEd2 = await waitFor(
@@ -1134,12 +1205,42 @@ async function main() {
     ed2Tab.destroy()
     ed2Tab = null
 
+    // Duplicate-tab scenario: cloned sessionStorage tabId must detect live tab1 via BroadcastChannel
+    const ssrDup = await adminClient.getEditorSsr(dxfId)
+    const dupStorage = new Map(tab1Storage)
+    const dupTab = await mountEditorHost({
+      client: adminClient,
+      ssr: ssrDup,
+      editorHostCode,
+      sessionStorageMap: dupStorage,
+      broadcastChannelHub: bcHub,
+    })
+    try {
+      dupTab.dispatchFromFrame({ type: 'ocs:ready' })
+      const openMsgDup = await waitFor(
+        () => dupTab.outboundMessages.find((m) => m.type === 'ocs:open'),
+        'Duplicate tab ocs:open'
+      )
+      assert.equal(openMsgDup.readOnly, true, 'Duplicate tab must open read-only instead of stealing lock')
+      assert.notEqual(
+        dupStorage.get('ocs_editor_tab_id'),
+        tab1Storage.get('ocs_editor_tab_id'),
+        'Duplicate tab must mint a distinct tabId via BroadcastChannel claim detection'
+      )
+      dupTab.dispatchFromFrame({ type: 'ocs:loaded', name: openMsgDup.name, readOnly: true })
+      assert.equal(dupTab.els['ocs-mode-badge'].textContent, 'View-only (Locked by another tab)')
+      assert.equal(dupTab.els['ocs-takeover-btn'].hidden, false)
+    } finally {
+      dupTab.destroy()
+    }
+
     const ssrTab2 = await adminClient.getEditorSsr(dxfId)
     tab2 = await mountEditorHost({
       client: adminClient,
       ssr: ssrTab2,
       editorHostCode,
       sessionStorageMap: new Map(), // distinct tab sessionStorage
+      broadcastChannelHub: bcHub,
     })
     tab2.dispatchFromFrame({ type: 'ocs:ready' })
     const openMsg2 = await waitFor(
@@ -1169,10 +1270,44 @@ async function main() {
     assert.equal(tab2.els['ocs-save-btn'].hidden, false)
     assert.equal(tab2.els['ocs-save-btn'].disabled, false)
 
+    // Displaced tab1 still has an active local lockToken and unexpired timer; pre-PUT heartbeat must catch takeover
+    const fetchIdxBeforeDisplacedSave = tab1.fetchHistory.length
+    await tab1.els['ocs-save-btn'].click()
+    tab1.dispatchFromFrame({
+      type: 'ocs:save',
+      saveId: 'save-displaced-tab1',
+      name: 'viewport_associations.dxf',
+      format: 'dxf',
+      buffer: v2DxfBytes,
+    })
+    const displacedAck = await waitFor(
+      () => tab1.outboundMessages.find((m) => m.type === 'ocs:saved' && m.saveId === 'save-displaced-tab1'),
+      'Displaced tab1 pre-PUT lock check copy ack'
+    )
+    assert.equal(displacedAck.ok, true)
+    createdCopiesToDelete.push(displacedAck.name)
+    assert.match(
+      displacedAck.name,
+      /^CAD\/viewport_associations \([^)]+\)\.dxf$/,
+      'Displaced tab1 pre-PUT check must detect takeover and save a copy'
+    )
+    assert.match(tab1.els['ocs-status'].textContent, /^Saved copy: /)
+    const displacedFetches = tab1.fetchHistory.slice(fetchIdxBeforeDisplacedSave)
+    assert(
+      displacedFetches.some((r) => r.method === 'POST' && r.url.includes(`/lock/${dxfId}/heartbeat`)),
+      'Expected pre-PUT heartbeat verification before displaced save'
+    )
+    assert.equal(
+      displacedFetches.some((r) => r.method === 'PUT' && r.url.endsWith('/CAD/viewport_associations.dxf')),
+      false,
+      'Displaced tab1 must NOT issue an in-place PUT to the original file'
+    )
+    await tab1.triggerPageHide()
+
     tab1.destroy()
     tab1 = tab2
     tab2 = null
-    pass('Test D: Cross-user locked view (no takeover) and same-user Take over editing -> Editable passed')
+    pass('Test D: Cross-user 423, duplicate-tab BroadcastChannel isolation, takeover, and displaced pre-PUT check passed')
 
     // Test E: Sub-second size-drift conflict + same-size wire 412 conflict modal -> Save as copy -> Target adoption
     const serverMutBytes = Buffer.concat([v2DxfBytes, Buffer.from('\n999\nCONFLICT_MUT\n')])
@@ -1317,6 +1452,7 @@ async function main() {
       ssr: ssrDwg,
       editorHostCode,
       sessionStorageMap: new Map(),
+      broadcastChannelHub: bcHub,
     })
     dwgTab.dispatchFromFrame({ type: 'ocs:ready' })
     const openDwg = await waitFor(
@@ -1367,6 +1503,7 @@ async function main() {
       ssr: ssrG,
       editorHostCode,
       sessionStorageMap: new Map(),
+      broadcastChannelHub: bcHub,
     })
     gTab.dispatchFromFrame({ type: 'ocs:ready' })
     const openG = await waitFor(
@@ -1469,6 +1606,7 @@ async function main() {
     pass('Test G: bfcache pagehide/pageshow recovery and contended copy-only fallback passed')
 
     // Test H: Large-drawing warning gate + deferred iframe load + outer Ctrl+S shortcut isolation
+    // + save-request error/watchdog recovery
     const baseHSsr = await adminClient.getEditorSsr(dxfId)
     const hSsr = {
       ...baseHSsr,
@@ -1480,6 +1618,7 @@ async function main() {
       ssr: hSsr,
       editorHostCode,
       sessionStorageMap: new Map(),
+      broadcastChannelHub: bcHub,
     })
     assert.equal(hTab.els['ocs-size-modal'].hidden, false, 'Large-file warning modal must start visible')
     assert.equal(hTab.els['ocs-editor-frame'].src, '', 'Iframe src must stay deferred until user confirms')
@@ -1506,14 +1645,75 @@ async function main() {
 
     const preventedCtrlS = hTab.dispatchWindowKeyDown({ key: 's', ctrlKey: true })
     assert.equal(preventedCtrlS, true, 'Expected outer Ctrl+S to prevent browser Save Page dialog')
-    assert(
-      hTab.outboundMessages.some((m) => m.type === 'ocs:request-save'),
+    assert.equal(
+      hTab.outboundMessages.filter((m) => m.type === 'ocs:request-save').length,
+      1,
       'Expected outer Ctrl+S to forward ocs:request-save to frame'
+    )
+
+    // Reset requestSaveInFlight on read_only error so Save does not wedge
+    hTab.dispatchFromFrame({
+      type: 'ocs:error',
+      code: 'read_only',
+      message: 'Read-only session: saving is disabled.',
+    })
+    assert.equal(hTab.els['ocs-status'].textContent, 'View-only (saving disabled)')
+    await hTab.els['ocs-save-btn'].click()
+    assert.equal(
+      hTab.outboundMessages.filter((m) => m.type === 'ocs:request-save').length,
+      2,
+      'read_only error must reset requestSaveInFlight so subsequent Save works'
     )
     await hTab.triggerPageHide()
     hTab.destroy()
     hTab = null
-    pass('Test H: large-drawing warning gate, deferred iframe load, and Ctrl+S shortcut isolation passed')
+
+    // Watchdog recovery when frame silently swallows ocs:request-save (e.g. cancelled modal)
+    const wdSsr = {
+      ...baseHSsr,
+      deferredSrc: false,
+      dataset: { ...baseHSsr.dataset, saveTimeoutMs: '80' },
+    }
+    const wdTab = await mountEditorHost({
+      client: adminClient,
+      ssr: wdSsr,
+      editorHostCode,
+      sessionStorageMap: new Map(),
+      broadcastChannelHub: bcHub,
+    })
+    try {
+      wdTab.dispatchFromFrame({ type: 'ocs:ready', version: '2026.45' })
+      const wdOpen = await waitFor(
+        () => wdTab.outboundMessages.find((m) => m.type === 'ocs:open'),
+        'Watchdog test ocs:open'
+      )
+      wdTab.dispatchFromFrame({ type: 'ocs:loaded', name: wdOpen.name, readOnly: false })
+      await wdTab.els['ocs-save-btn'].click()
+      await wdTab.els['ocs-save-btn'].click()
+      assert.equal(
+        wdTab.checkBeforeUnloadBlocked(),
+        true,
+        'beforeunload must block while save request is pending'
+      )
+      await new Promise((r) => setTimeout(r, 150))
+      assert.equal(
+        wdTab.checkBeforeUnloadBlocked(),
+        false,
+        'Save watchdog expiry must clear requestSaveInFlight and saveRequestPending'
+      )
+      assert.equal(wdTab.els['ocs-host-error'].hidden, true, 'Save watchdog must not open error overlay')
+      assert.match(wdTab.els['ocs-status'].textContent, /^Save did not complete/)
+      await wdTab.els['ocs-save-btn'].click()
+      assert.equal(
+        wdTab.outboundMessages.filter((m) => m.type === 'ocs:request-save').length,
+        2,
+        'Save must recover after save watchdog expiry'
+      )
+      await wdTab.triggerPageHide()
+    } finally {
+      wdTab.destroy()
+    }
+    pass('Test H: large-drawing gate, deferred iframe load, Ctrl+S isolation, and save-watchdog recovery passed')
 
     console.log('ALL FRONTEND HOST LIVE INTEGRATION TESTS PASSED')
   } finally {

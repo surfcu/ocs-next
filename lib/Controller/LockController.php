@@ -12,8 +12,13 @@ use OCP\AppFramework\Http\Attribute\NoAdminRequired;
 use OCP\AppFramework\Http\JSONResponse;
 use OCP\Constants;
 use OCP\Files\File;
+use OCP\Files\ForbiddenException;
+use OCP\Files\InvalidCharacterInPathException;
+use OCP\Files\InvalidPathException;
 use OCP\Files\IRootFolder;
 use OCP\Files\NotFoundException;
+use OCP\Files\NotPermittedException;
+use OCP\Files\StorageNotAvailableException;
 use OCP\IRequest;
 use OCP\IUserSession;
 
@@ -48,7 +53,11 @@ class LockController extends Controller {
             );
         }
 
-        $tabId = (string)$this->request->getParam('tabId', 'default');
+        $rawTabId = $this->request->getParam('tabId', 'default');
+        if ($rawTabId !== null && !is_string($rawTabId)) {
+            return new JSONResponse(['acquired' => false, 'reason' => 'invalid_tab_id'], Http::STATUS_BAD_REQUEST);
+        }
+        $tabId = $rawTabId ?? 'default';
         $rawForce = $this->request->getParam('force', false);
         $force = $rawForce === true || $rawForce === 1 || $rawForce === '1' || $rawForce === 'true';
         $result = $this->lockService->acquire(
@@ -79,7 +88,8 @@ class LockController extends Controller {
             return new JSONResponse(['ok' => false, 'reason' => 'no_write_permission'], Http::STATUS_FORBIDDEN);
         }
 
-        $token = (string)$this->request->getParam('token', '');
+        $rawToken = $this->request->getParam('token', '');
+        $token = is_string($rawToken) ? $rawToken : '';
         $result = $this->lockService->heartbeat($file->getId(), $user->getUID(), $token);
 
         if (!empty($result['ok'])) {
@@ -100,16 +110,24 @@ class LockController extends Controller {
 
         $file = $this->resolveCadFile($user->getUID(), $fileId);
         $canonicalId = $file !== null ? $file->getId() : $fileId;
-        $token = (string)$this->request->getParam('token', '');
+        $rawToken = $this->request->getParam('token', '');
+        $token = is_string($rawToken) ? $rawToken : '';
         $released = $this->lockService->release($canonicalId, $user->getUID(), $token);
         return new JSONResponse(['ok' => true, 'released' => $released], Http::STATUS_OK);
     }
 
     private function resolveCadFile(string $uid, int $fileId): ?File {
-        $userFolder = $this->rootFolder->getUserFolder($uid);
         try {
+            $userFolder = $this->rootFolder->getUserFolder($uid);
             $nodes = $userFolder->getById($fileId);
-        } catch (NotFoundException) {
+        } catch (
+            NotFoundException
+            | ForbiddenException
+            | NotPermittedException
+            | StorageNotAvailableException
+            | InvalidPathException
+            | InvalidCharacterInPathException
+        ) {
             return null;
         }
 

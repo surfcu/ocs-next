@@ -7,9 +7,10 @@
   "type": "module",
   "scripts": {
     "build": "node scripts/build-js.mjs",
-    "watch": "vite build --watch"
+    "watch": "node scripts/build-js.mjs --watch"
   },
   "dependencies": {
+    "@nextcloud/auth": "^2.6.0",
     "@nextcloud/axios": "^2.5.0",
     "@nextcloud/files": "^3.9.0",
     "@nextcloud/router": "^3.0.1"

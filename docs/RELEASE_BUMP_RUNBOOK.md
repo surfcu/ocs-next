@@ -100,8 +100,11 @@ Repeatable checklist for upgrading the bundled `HakanSeven12/OpenCADStudio` WASM
 
 If a new `OCS_REF` fails any verification gate:
 ```bash
-git checkout -- spike/build-ocs-wasm.sh patches/ public/wasm/ js/
+git checkout -- spike/build-ocs-wasm.sh patches/
 git -C vendor/OpenCADStudio reset --hard
 git -C vendor/OpenCADStudio clean -fd
+./spike/build-ocs-wasm.sh --force-build --install-app
+npm run build
 ```
+*(Since `public/wasm/` and `js/` are gitignored build outputs, `git checkout` alone does not restore them—rebuild them from the reverted `OCS_REF` and `patches/`.)*
 Then re-run `./scripts/verify-phase2.sh` to confirm the prior `OCS_REF` baseline passes cleanly.

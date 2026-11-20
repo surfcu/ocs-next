@@ -202,50 +202,12 @@ PY
     fi
 fi
 
-rm -rf "${SPIKE_DIST}"
-mkdir -p "${SPIKE_DIST}"
-cp -a "${TRUNK_OUT}/." "${SPIKE_DIST}/"
-mkdir -p "${SPIKE_DIST}/fixtures"
-for fixture_name in \
-    viewport_associations.dxf \
-    page-setups-metric.dwg \
-    page-setups-metric.dxf \
-    embedded-image-print.dxf; do
-    if [[ -f "${ROOT_DIR}/tests/fixtures/${fixture_name}" ]]; then
-        cp -f "${ROOT_DIR}/tests/fixtures/${fixture_name}" "${SPIKE_DIST}/fixtures/"
-    fi
-done
-echo "Copied web bundle to ${SPIKE_DIST}"
-
-if (( INSTALL_APP == 1 )); then
-    mkdir -p "${APP_WASM_DIR}"
-    find "${APP_WASM_DIR}" -mindepth 1 ! -name '.gitkeep' ! -name '.htaccess' -exec rm -rf {} +
-    cp -a "${TRUNK_OUT}/." "${APP_WASM_DIR}/"
-
-    OCS_COMMIT="$(git -C "${VENDOR_DIR}" rev-parse HEAD 2>/dev/null || echo unknown)"
-    python3 - "${TRUNK_OUT}" "${APP_WASM_DIR}" "${OCS_REF}" "${OCS_COMMIT}" <<'PY'
+WORKER_VERSION="$(python3 - "${TRUNK_OUT}" <<'PY'
 import hashlib
-import json
 import pathlib
-import re
 import sys
 
 trunk_out = pathlib.Path(sys.argv[1])
-app_wasm = pathlib.Path(sys.argv[2])
-ocs_ref = sys.argv[3]
-ocs_commit = sys.argv[4]
-
-index_html = (trunk_out / "index.html").read_text(encoding="utf-8")
-js_match = re.search(r"from\s+['\"]\.\/(OpenCADStudio-[0-9a-f]+\.js)['\"]", index_html)
-wasm_match = re.search(r"module_or_path:\s*['\"]\.\/(OpenCADStudio-[0-9a-f]+_bg\.wasm)['\"]", index_html)
-if not js_match or not wasm_match:
-    sys.exit("Failed to extract paired JS/WASM filenames from index.html")
-
-js_name = js_match.group(1)
-wasm_name = wasm_match.group(1)
-if not (app_wasm / js_name).is_file() or not (app_wasm / wasm_name).is_file():
-    sys.exit(f"Missing paired bundle files in {app_wasm}: {js_name}, {wasm_name}")
-
 hasher = hashlib.sha256()
 for rel in (
     "ocs-parse-worker.js",
@@ -258,8 +220,72 @@ for rel in (
     hasher.update(rel.encode("utf-8"))
     hasher.update(b"\0")
     hasher.update(target.read_bytes())
+print(hasher.hexdigest()[:12])
+PY
+)"
 
-worker_version = hasher.hexdigest()[:12]
+rm -rf "${SPIKE_DIST}"
+mkdir -p "${SPIKE_DIST}"
+cp -a "${TRUNK_OUT}/." "${SPIKE_DIST}/"
+rm -f "${SPIKE_DIST}/.trunk-lock"
+python3 - "${SPIKE_DIST}/ocs-parse-worker.js" "${WORKER_VERSION}" <<'PY'
+import pathlib
+import re
+import sys
+
+worker_js_path = pathlib.Path(sys.argv[1])
+worker_version = sys.argv[2]
+worker_js = worker_js_path.read_text(encoding="utf-8")
+updated_worker_js, sub_count = re.subn(
+    r"(\./worker_pkg/ocs_web_worker(?:_bg\.wasm|\.js)\?v=\d+)(?:&b=[0-9a-f]+)?",
+    rf"\1&b={worker_version}",
+    worker_js,
+)
+if sub_count != 2:
+    sys.exit(f"Expected 2 worker_pkg URLs in {worker_js_path}, patched {sub_count}")
+worker_js_path.write_text(updated_worker_js, encoding="utf-8")
+PY
+mkdir -p "${SPIKE_DIST}/fixtures"
+for fixture_name in \
+    viewport_associations.dxf \
+    page-setups-metric.dwg \
+    page-setups-metric.dxf \
+    embedded-image-print.dxf; do
+    if [[ -f "${ROOT_DIR}/tests/fixtures/${fixture_name}" ]]; then
+        cp -f "${ROOT_DIR}/tests/fixtures/${fixture_name}" "${SPIKE_DIST}/fixtures/"
+    fi
+done
+chmod -R u=rwX,go=rX "${SPIKE_DIST}"
+echo "Copied web bundle to ${SPIKE_DIST}"
+
+if (( INSTALL_APP == 1 )); then
+    mkdir -p "${APP_WASM_DIR}"
+    find "${APP_WASM_DIR}" -mindepth 1 ! -name '.gitkeep' ! -name '.htaccess' -exec rm -rf {} +
+    cp -a "${TRUNK_OUT}/." "${APP_WASM_DIR}/"
+
+    OCS_COMMIT="$(git -C "${VENDOR_DIR}" rev-parse HEAD 2>/dev/null || echo unknown)"
+    python3 - "${TRUNK_OUT}" "${APP_WASM_DIR}" "${OCS_REF}" "${OCS_COMMIT}" "${WORKER_VERSION}" <<'PY'
+import json
+import pathlib
+import re
+import sys
+
+trunk_out = pathlib.Path(sys.argv[1])
+app_wasm = pathlib.Path(sys.argv[2])
+ocs_ref = sys.argv[3]
+ocs_commit = sys.argv[4]
+worker_version = sys.argv[5]
+
+index_html = (trunk_out / "index.html").read_text(encoding="utf-8")
+js_match = re.search(r"from\s+['\"]\.\/(OpenCADStudio-[0-9a-f]+\.js)['\"]", index_html)
+wasm_match = re.search(r"module_or_path:\s*['\"]\.\/(OpenCADStudio-[0-9a-f]+_bg\.wasm)['\"]", index_html)
+if not js_match or not wasm_match:
+    sys.exit("Failed to extract paired JS/WASM filenames from index.html")
+
+js_name = js_match.group(1)
+wasm_name = wasm_match.group(1)
+if not (app_wasm / js_name).is_file() or not (app_wasm / wasm_name).is_file():
+    sys.exit(f"Missing paired bundle files in {app_wasm}: {js_name}, {wasm_name}")
 
 worker_js_path = app_wasm / "ocs-parse-worker.js"
 worker_js = worker_js_path.read_text(encoding="utf-8")
@@ -286,13 +312,14 @@ print(f"Wrote {app_wasm / 'asset-manifest.json'} (workerVersion={worker_version}
 PY
 
     rm -f \
+        "${APP_WASM_DIR}/.trunk-lock" \
         "${APP_WASM_DIR}/index.html" \
         "${APP_WASM_DIR}/ocs-control.js" \
         "${APP_WASM_DIR}/sw.js" \
         "${APP_WASM_DIR}/app.webmanifest" \
         "${APP_WASM_DIR}/fonts/generate.sh"
 
-    chmod -R a+rX "${APP_WASM_DIR}"
+    chmod -R u=rwX,go=rX "${APP_WASM_DIR}"
     echo "Installed web bundle into Nextcloud app asset folder: ${APP_WASM_DIR}"
 fi
 

@@ -25,13 +25,65 @@ class LockService {
         $qb->executeStatement();
     }
 
+    private function purgeExpiredForFile(int $fileId, int $now): void {
+        $qb = $this->db->getQueryBuilder();
+        $qb->delete(self::TABLE)
+            ->where($qb->expr()->eq('file_id', $qb->createNamedParameter($fileId, IQueryBuilder::PARAM_INT)))
+            ->andWhere($qb->expr()->lte('expires_at', $qb->createNamedParameter($now, IQueryBuilder::PARAM_INT)));
+        $qb->executeStatement();
+    }
+
+    private static function truncateUtf8(string $value, int $maxBytes): string {
+        $trimmed = trim($value);
+        if ($trimmed === '' || $maxBytes <= 0) {
+            return '';
+        }
+        if (function_exists('mb_check_encoding') && !mb_check_encoding($trimmed, 'UTF-8')) {
+            if (function_exists('mb_scrub')) {
+                $trimmed = mb_scrub($trimmed, 'UTF-8');
+            } elseif (function_exists('iconv')) {
+                $scrubbed = @iconv('UTF-8', 'UTF-8//IGNORE', $trimmed);
+                $trimmed = $scrubbed === false ? '' : $scrubbed;
+            }
+        }
+        if (strlen($trimmed) <= $maxBytes) {
+            return $trimmed;
+        }
+        if (function_exists('mb_strcut')) {
+            return mb_strcut($trimmed, 0, $maxBytes, 'UTF-8');
+        }
+        $cut = substr($trimmed, 0, $maxBytes);
+        $len = strlen($cut);
+        $pos = $len - 1;
+        while ($pos >= 0 && (ord($cut[$pos]) & 0xC0) === 0x80) {
+            $pos--;
+        }
+        if ($pos < 0) {
+            return '';
+        }
+        $lead = ord($cut[$pos]);
+        if (($lead & 0x80) === 0) {
+            return $cut;
+        }
+        $expected = match (true) {
+            ($lead & 0xE0) === 0xC0 => 2,
+            ($lead & 0xF0) === 0xE0 => 3,
+            ($lead & 0xF8) === 0xF0 => 4,
+            default => 1,
+        };
+        if (($len - $pos) < $expected) {
+            return substr($cut, 0, $pos);
+        }
+        return $cut;
+    }
+
     /**
      * @return array{fileId: int, holderUid: string, holderDisplayName: string, tabId: string, expiresAt: int, ttlSeconds: int}|null
      */
     public function getActiveLock(int $fileId): ?array {
-        $this->purgeExpired(time());
+        $now = time();
         $row = $this->fetchRow($fileId);
-        if ($row === null) {
+        if ($row === null || (int)$row['expires_at'] <= $now) {
             return null;
         }
         return [
@@ -54,8 +106,8 @@ class LockService {
         $now = time();
         $this->purgeExpired($now);
 
-        $safeTabId = substr(trim($tabId), 0, 64) ?: 'default';
-        $safeDisplayName = substr(trim($displayName) ?: $uid, 0, 128);
+        $safeTabId = self::truncateUtf8($tabId, 64) ?: 'default';
+        $safeDisplayName = self::truncateUtf8($displayName, 128) ?: self::truncateUtf8($uid, 128);
         $expiresAt = $now + self::TTL_SECONDS;
 
         $existing = $this->fetchRow($fileId);
@@ -126,10 +178,11 @@ class LockService {
      */
     public function heartbeat(int $fileId, string $uid, string $token): array {
         $now = time();
-        $this->purgeExpired($now);
-
         $row = $this->fetchRow($fileId);
-        if ($row === null) {
+        if ($row === null || (int)$row['expires_at'] <= $now) {
+            if ($row !== null) {
+                $this->purgeExpiredForFile($fileId, $now);
+            }
             return [
                 'ok' => false,
                 'reason' => 'expired',
@@ -147,12 +200,38 @@ class LockService {
                 ->set('expires_at', $qb->createNamedParameter($expiresAt, IQueryBuilder::PARAM_INT))
                 ->where($qb->expr()->eq('file_id', $qb->createNamedParameter($fileId, IQueryBuilder::PARAM_INT)))
                 ->andWhere($qb->expr()->eq('owner_uid', $qb->createNamedParameter($uid)))
-                ->andWhere($qb->expr()->eq('lock_token', $qb->createNamedParameter($token)));
-            $qb->executeStatement();
-            return [
-                'ok' => true,
-                'expiresAt' => $expiresAt,
-            ];
+                ->andWhere($qb->expr()->eq('lock_token', $qb->createNamedParameter($token)))
+                ->andWhere($qb->expr()->gt('expires_at', $qb->createNamedParameter($now, IQueryBuilder::PARAM_INT)));
+            $affected = $qb->executeStatement();
+            if ($affected > 0) {
+                return [
+                    'ok' => true,
+                    'expiresAt' => $expiresAt,
+                ];
+            }
+
+            // MySQL returns 0 affected rows when expires_at already equals $expiresAt
+            // (same Unix second). Re-read to distinguish same-second refresh from takeover/expiry.
+            $after = $this->fetchRow($fileId);
+            if ($after === null || (int)$after['expires_at'] <= $now) {
+                if ($after !== null) {
+                    $this->purgeExpiredForFile($fileId, $now);
+                }
+                return [
+                    'ok' => false,
+                    'reason' => 'expired',
+                ];
+            }
+            if (
+                (string)$after['owner_uid'] === $uid
+                && hash_equals((string)$after['lock_token'], $token)
+            ) {
+                return [
+                    'ok' => true,
+                    'expiresAt' => (int)$after['expires_at'],
+                ];
+            }
+            $row = $after;
         }
 
         return [

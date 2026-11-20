@@ -110,11 +110,15 @@ PY
 )"
 pass "asset-manifest.json valid (workerVersion=${WORKER_VER})"
 
-for pruned in index.html ocs-control.js sw.js app.webmanifest asset-manifest.json; do
+for pruned in index.html ocs-control.js sw.js app.webmanifest asset-manifest.json .trunk-lock; do
     code="$(curl -sS -o /dev/null -w '%{http_code}' "${BASE_URL}/custom_apps/opencadstudio/public/wasm/${pruned}")"
     [[ "${code}" == "404" ]] || fail "Pruned artifact ${pruned} returned ${code}, expected 404"
 done
-pass "Pruned standalone Trunk artifacts and asset-manifest.json return 404"
+pass "Pruned standalone Trunk artifacts, .trunk-lock, and asset-manifest.json return 404"
+
+BAD_PERMS="$(find "${ROOT_DIR}/public/wasm" -perm /022)"
+[[ -z "${BAD_PERMS}" ]] || fail "Found group/world-writable paths in public/wasm: ${BAD_PERMS}"
+pass "public/wasm permissions strip group/world write bits"
 
 for nc_asset in ocs-parse-worker.js worker_pkg/ocs_web_worker.js worker_pkg/ocs_web_worker_bg.wasm; do
     hdr="$(curl -sSI "${BASE_URL}/custom_apps/opencadstudio/public/wasm/${nc_asset}" | tr -d '\r')"
@@ -267,12 +271,21 @@ OLD_HB_CODE="$(curl -sS -o "${TMP_DIR}/old_hb.json" -w '%{http_code}' -b "${ADMI
 [[ "${OLD_HB_CODE}" == "423" && "$(json_field "$(cat "${TMP_DIR}/old_hb.json")" "sameUserOtherTab")" == "true" ]] || fail "Displaced tab heartbeat expected 423 sameUserOtherTab=true, got ${OLD_HB_CODE}: $(cat "${TMP_DIR}/old_hb.json")"
 pass "Cross-user force rejected (423); same-user force takeover rotated token and displaced old tab"
 
-# Expire lock in SQLite to verify TTL purge and heartbeat 409
+# Expire lock in SQLite to verify read-only GET skips purge while heartbeat returns 409 and purges
 docker exec "${CONTAINER_NAME}" php -r '
     $dbPath = is_file("/var/www/html/data/nextcloud.db") ? "/var/www/html/data/nextcloud.db" : "/var/www/html/data/owncloud.db";
     $db = new SQLite3($dbPath);
     $db->exec("UPDATE oc_ocs_file_locks SET expires_at = 1 WHERE file_id = " . (int)$argv[1]);
 ' "${DXF_ID}"
+
+curl -sS -b "${EDITOR2_JAR}" "${BASE_URL}/index.php/apps/opencadstudio/edit/${DXF_ID}" -o "${TMP_DIR}/ed2_exp_get.html"
+grep -q 'data-locked-by=""' "${TMP_DIR}/ed2_exp_get.html" || fail "GET /edit did not ignore expired lock"
+EXP_ROW_COUNT="$(docker exec "${CONTAINER_NAME}" php -r '
+    $dbPath = is_file("/var/www/html/data/nextcloud.db") ? "/var/www/html/data/nextcloud.db" : "/var/www/html/data/owncloud.db";
+    $db = new SQLite3($dbPath);
+    echo (int)$db->querySingle("SELECT COUNT(*) FROM oc_ocs_file_locks WHERE file_id = " . (int)$argv[1]);
+' "${DXF_ID}")"
+[[ "${EXP_ROW_COUNT}" == "1" ]] || fail "GET /edit unexpectedly wrote/deleted expired lock row (count=${EXP_ROW_COUNT})"
 
 EXP_HB_CODE="$(curl -sS -o "${TMP_DIR}/exp_hb.json" -w '%{http_code}' -b "${ADMIN_JAR}" -X POST \
     -H 'Content-Type: application/json' -H "requesttoken: ${ADMIN_TOKEN}" \
@@ -292,7 +305,49 @@ REL_ED2_CODE="$(curl -sS -o "${TMP_DIR}/ed2_rel.json" -w '%{http_code}' -b "${ED
     -d "{\"token\":\"${ED2_LOCK_TOKEN}\"}" \
     "${BASE_URL}/index.php/apps/opencadstudio/lock/${DXF_ID}/release")"
 [[ "${REL_ED2_CODE}" == "200" && "$(json_field "$(cat "${TMP_DIR}/ed2_rel.json")" "released")" == "true" ]] || fail "Clean release failed (${REL_ED2_CODE})"
-pass "TTL expiry (409 heartbeat), automatic purge recovery, and clean release verified"
+
+docker exec -u www-data "${CONTAINER_NAME}" php -r '
+    require_once "/var/www/html/lib/base.php";
+    $svc = \OC::$server->get(\OCA\OpenCadStudio\Service\LockService::class);
+    $fileId = (int)$argv[1];
+    $longEmojiName = str_repeat("\u{1F600}", 40);
+    $longEmojiTab = str_repeat("\u{1F600}", 20);
+    $res = $svc->acquire($fileId, "utf8test", $longEmojiName, $longEmojiTab);
+    if (empty($res["acquired"]) || empty($res["token"])) {
+        fwrite(STDERR, "UTF-8 lock acquire failed\n");
+        exit(1);
+    }
+    $lock = $svc->getActiveLock($fileId);
+    if ($lock === null || !mb_check_encoding($lock["holderDisplayName"], "UTF-8") || strlen($lock["holderDisplayName"]) > 128 || !mb_check_encoding($lock["tabId"], "UTF-8") || strlen($lock["tabId"]) > 64) {
+        fwrite(STDERR, "Invalid UTF-8 truncation in LockService\n");
+        exit(1);
+    }
+    $svc->release($fileId, "utf8test", $res["token"]);
+
+    $tmp = tempnam(sys_get_temp_dir(), "ocs-mime-");
+    file_put_contents($tmp, "{broken json");
+    $warnings = [];
+    $out = new class($warnings) implements \OCP\Migration\IOutput {
+        public function __construct(private array &$warnings) {}
+        public function debug(string $message): void {}
+        public function info($message) {}
+        public function warning($message) { $this->warnings[] = $message; }
+        public function startProgress($max = 0) {}
+        public function advance($step = 1, $description = "") {}
+        public function finishProgress() {}
+    };
+    $step = new \OCA\OpenCadStudio\Migration\RegisterMimeTypes();
+    $ref = new ReflectionMethod($step, "mergeJsonFile");
+    $ref->setAccessible(true);
+    $ref->invoke($step, $tmp, ["dxf" => ["application/dxf"]], $out);
+    $after = file_get_contents($tmp);
+    @unlink($tmp);
+    if ($after !== "{broken json" || count($warnings) !== 1) {
+        fwrite(STDERR, "RegisterMimeTypes overwrote malformed JSON or missed warning\n");
+        exit(1);
+    }
+' "${DXF_ID}"
+pass "Read-only GET expired lock check, heartbeat 409 purge, UTF-8 lock truncation, malformed MIME guard, and clean release verified"
 
 echo "=== 4. Checking POST /new (explicit name, 409 duplicate, 400 validation, Untitled fallback, read-only 403) ==="
 curl -sS -u "${NC_USER}:${NC_PASS}" -X DELETE "${BASE_URL}/remote.php/dav/files/${NC_USER}/CAD/_verify_new" >/dev/null 2>&1 || true

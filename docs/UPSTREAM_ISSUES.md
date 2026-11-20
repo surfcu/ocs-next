@@ -28,11 +28,12 @@ During Phase 0 (`docs/PHASE_0_REPORT.md`) and pre-Phase-2 Opus review (`docs/PRE
 
 ---
 
-## 2. Ready-to-File Upstream Issue Drafts (`HakanSeven12/OpenCADStudio`)
+## 2. Filed Upstream Issues & Pull Requests (`HakanSeven12/OpenCADStudio`)
 
-### Draft Issue #1 — Shared `*D<n>` Block Name Collision Across Multiple `DIMENSION` Entities
+### Issue #1 — Shared `*D<n>` Block Name Collision Across Multiple `DIMENSION` Entities
 
-**Suggested Title:** `bake_dimension_blocks: deduplicate shared anonymous *D<n> block names and guard invalidate_dim_block against multi-reference deletion`  
+- **Upstream Issue:** [#3022](https://github.com/HakanSeven12/OpenCADStudio/issues/3022) (filed 2026-11-14)  
+**Title:** `bake_dimension_blocks: deduplicate shared anonymous *D<n> block names and guard invalidate_dim_block against multi-reference deletion`  
 **Affected Upstream Files (`v2026.45`):**
 - `src/modules/draw/modify/explode.rs` (`sync_dimension_base_points_and_collect_pending` L2572-2623, `bake_dimension_blocks` L2695-2763, `invalidate_dim_block` L2766-2792)
 - Reproducer fixture in `ocs-next`: [repro-shared-dim-block.dxf](file:///home/surfcu/ocs-next/tests/fixtures/repro-shared-dim-block.dxf) (`2,927` B)
@@ -62,12 +63,13 @@ In `sync_dimension_base_points_and_collect_pending()` (`src/modules/draw/modify/
 
 ---
 
-### Draft Issue #2 — Upstream `?embed=1` Host Bridge Contribution
+### Contribution #2 — Upstream `?embed=1` Host Bridge Pull Request
 
+- **Upstream PR:** [#3025](https://github.com/HakanSeven12/OpenCADStudio/pull/3025) (`surfcu:feat/web-embed-host-bridge`, commit `de1b3f4f7c7a8cd75abd6041bd3d59ec3f5f412c`, filed 2026-11-14)
 - **Patch Location:** [patches/0001-web-embed-bridge.patch](file:///home/surfcu/ocs-next/patches/0001-web-embed-bridge.patch) (`867` lines)
 - **Protocol Spec:** [HOST_BRIDGE_SPEC.md](file:///home/surfcu/ocs-next/docs/HOST_BRIDGE_SPEC.md)
 - **Summary of Minimal Upstream Scope (`?embed=1`):**
   - Read-only mode enforcement (`read_only` error code on `on_save_file` when `?embed=1` host opens read-only).
   - Non-invasive `window.postMessage` lifecycle (`ocs:ready`, `ocs:open`, `ocs:loaded`, `ocs:dirty`, `ocs:request-save`, `ocs:save`, `ocs:saved` with `saveId`, `ocs:error`).
   - Disable OPFS `web_recent` / `web_autosave`, `localStorage` `web_session`, `navigator.storage.persist()`, and service worker registration when `?embed=1` is active so Nextcloud/cloud hosts remain the single source of truth without throwing `GetDirectory` security errors in restricted/private contexts.
-- **Status:** Stable in `ocs-next` against `v2026.45` (zero regressions across Phase 1–3 verification). Ready to upstream once external dogfooding confirms no additional host-bridge fields (e.g., optional Phase 3 relative XREF/SHX/CTB fetch hook) are needed.
+- **Status:** Submitted upstream (`#3025` against `HakanSeven12/OpenCADStudio` `main`). [patches/0001-web-embed-bridge.patch](file:///home/surfcu/ocs-next/patches/0001-web-embed-bridge.patch) remains applied to pinned `v2026.45` in `ocs-next` until `#3025` is merged and retired via [RELEASE_BUMP_RUNBOOK.md](file:///home/surfcu/ocs-next/docs/RELEASE_BUMP_RUNBOOK.md).

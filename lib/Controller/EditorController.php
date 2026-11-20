@@ -84,11 +84,21 @@ class EditorController extends Controller {
             return $renderError('Not authenticated', 'Sign in to Nextcloud to view CAD drawings.');
         }
 
-        $userFolder = $this->rootFolder->getUserFolder($user->getUID());
         try {
+            $userFolder = $this->rootFolder->getUserFolder($user->getUID());
             $nodes = $userFolder->getById($fileId);
-        } catch (NotFoundException) {
+        } catch (NotFoundException | InvalidPathException | InvalidCharacterInPathException) {
             $nodes = [];
+        } catch (ForbiddenException | NotPermittedException) {
+            return $renderError(
+                'Permission denied',
+                'You do not have permission to open this drawing.'
+            );
+        } catch (StorageNotAvailableException) {
+            return $renderError(
+                'Storage unavailable',
+                'The file storage for this drawing is temporarily unavailable.'
+            );
         }
 
         if ($nodes === []) {
@@ -191,7 +201,11 @@ class EditorController extends Controller {
             return new JSONResponse(['error' => 'Not authenticated'], Http::STATUS_UNAUTHORIZED);
         }
 
-        $rawDir = (string)$this->request->getParam('dir', '/');
+        $rawDirParam = $this->request->getParam('dir', '/');
+        if (!is_string($rawDirParam)) {
+            return new JSONResponse(['error' => 'Invalid target directory'], Http::STATUS_BAD_REQUEST);
+        }
+        $rawDir = $rawDirParam;
         if (str_contains($rawDir, "\0") || preg_match('#(^|/)\.\.(/|$)#', str_replace('\\', '/', $rawDir)) === 1) {
             return new JSONResponse(['error' => 'Invalid target directory'], Http::STATUS_BAD_REQUEST);
         }

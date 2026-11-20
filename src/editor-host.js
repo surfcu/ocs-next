@@ -36,29 +36,40 @@ function formatByteSize(bytes) {
   return `${n} B`
 }
 
-function unescapeXmlEntities(value) {
-  return value
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&amp;/g, '&')
+const XML_ENTITY_MAP = {
+  quot: '"',
+  apos: "'",
+  lt: '<',
+  gt: '>',
+  amp: '&',
 }
 
-function getOrCreateTabId() {
+function unescapeXmlEntities(value) {
+  return String(value).replace(/&(quot|apos|lt|gt|amp);/g, (_, name) => XML_ENTITY_MAP[name])
+}
+
+function mintRandomTabId() {
+  try {
+    const bytes = new Uint8Array(12)
+    window.crypto.getRandomValues(bytes)
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
+  } catch {
+    return `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`
+  }
+}
+
+function getInitialStoredTabId() {
   const key = 'ocs_editor_tab_id'
   try {
     const existing = window.sessionStorage.getItem(key)
     if (existing && /^[a-zA-Z0-9_-]{8,64}$/.test(existing)) {
-      return existing
+      return { id: existing, fromStorage: true }
     }
-    const bytes = new Uint8Array(12)
-    window.crypto.getRandomValues(bytes)
-    const id = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
+    const id = mintRandomTabId()
     window.sessionStorage.setItem(key, id)
-    return id
+    return { id, fromStorage: false }
   } catch {
-    return `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`
+    return { id: mintRandomTabId(), fromStorage: false }
   }
 }
 
@@ -71,7 +82,7 @@ async function fetchPropfindMeta(url) {
         Depth: '0',
         'Content-Type': 'application/xml; charset=utf-8',
       },
-      data: '<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns"><d:prop><d:getetag/><d:getcontentlength/><oc:fileid/></d:prop></d:propfind>',
+      data: '<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns"><d:prop><d:getetag/><d:getcontentlength/><oc:fileid/><oc:checksums/></d:prop></d:propfind>',
       responseType: 'text',
     })
     const xml = typeof res.data === 'string' ? res.data : ''
@@ -84,13 +95,23 @@ async function fetchPropfindMeta(url) {
     const idMatch = xml.match(
       /<(?:[a-zA-Z0-9_-]+:)?fileid\b[^>]*>([0-9]+)<\/(?:[a-zA-Z0-9_-]+:)?fileid>/i
     )
+    const checksumList = []
+    const checksumRe =
+      /<(?:[a-zA-Z0-9_-]+:)?checksum\b[^>]*>([^<]+)<\/(?:[a-zA-Z0-9_-]+:)?checksum>/gi
+    let csMatch
+    while ((csMatch = checksumRe.exec(xml)) !== null) {
+      const cleaned = unescapeXmlEntities(csMatch[1].trim())
+      if (cleaned) checksumList.push(cleaned)
+    }
+    checksumList.sort()
     return {
       etag: etagMatch ? unescapeXmlEntities(etagMatch[1].trim()) : null,
       size: sizeMatch ? Number(sizeMatch[1]) : null,
       fileId: idMatch ? Number(idMatch[1]) : null,
+      checksums: checksumList.length > 0 ? checksumList.join(' ') : null,
     }
   } catch {
-    return { etag: null, size: null, fileId: null }
+    return { etag: null, size: null, fileId: null, checksums: null }
   }
 }
 
@@ -144,7 +165,87 @@ document.addEventListener('DOMContentLoaded', () => {
   let pageHidden = false
   let lockExpiresAtMs = 0
   let consecutiveHeartbeatFailures = 0
-  const tabId = getOrCreateTabId()
+  const initialTab = getInitialStoredTabId()
+  let tabId = initialTab.id
+  let tabIdResolved = !initialTab.fromStorage
+  let tabIdProbePromise = null
+  let claimChannelActive = false
+  let activeProbeId = null
+  let claimChannel = null
+  try {
+    if (typeof BroadcastChannel === 'function') {
+      claimChannel = new BroadcastChannel('ocs_editor_tab_claim')
+      claimChannel.addEventListener('message', (event) => {
+        const msg = event?.data
+        if (!claimChannelActive || !msg || msg.type !== 'who-owns') return
+        if (msg.tabId === tabId && msg.probeId && msg.probeId !== activeProbeId) {
+          claimChannel.postMessage({ type: 'i-own', tabId, probeId: msg.probeId })
+        }
+      })
+    }
+  } catch {
+    claimChannel = null
+  }
+
+  function ensureUniqueTabId() {
+    if (tabIdResolved) {
+      claimChannelActive = true
+      return Promise.resolve(tabId)
+    }
+    if (tabIdProbePromise) {
+      return tabIdProbePromise
+    }
+    if (!claimChannel) {
+      tabIdResolved = true
+      claimChannelActive = true
+      return Promise.resolve(tabId)
+    }
+
+    const queriedId = tabId
+    const probeId = mintRandomTabId()
+    activeProbeId = probeId
+
+    tabIdProbePromise = new Promise((resolve) => {
+      let settled = false
+      const finish = (claimedByOther) => {
+        if (settled) return
+        settled = true
+        window.clearTimeout(timer)
+        claimChannel.removeEventListener('message', onReply)
+        activeProbeId = null
+        if (claimedByOther) {
+          tabId = mintRandomTabId()
+          try {
+            window.sessionStorage.setItem('ocs_editor_tab_id', tabId)
+          } catch {
+            // non-fatal
+          }
+        }
+        tabIdResolved = true
+        claimChannelActive = true
+        resolve(tabId)
+      }
+      const onReply = (event) => {
+        const msg = event?.data
+        if (
+          msg &&
+          msg.type === 'i-own' &&
+          msg.tabId === queriedId &&
+          msg.probeId === probeId
+        ) {
+          finish(true)
+        }
+      }
+      claimChannel.addEventListener('message', onReply)
+      const timer = window.setTimeout(() => finish(false), 45)
+      try {
+        claimChannel.postMessage({ type: 'who-owns', tabId: queriedId, probeId })
+      } catch {
+        finish(false)
+      }
+    })
+    return tabIdProbePromise
+  }
 
   const frame = document.getElementById('ocs-editor-frame')
   const filenameEl = document.getElementById('ocs-filename')
@@ -175,16 +276,19 @@ document.addEventListener('DOMContentLoaded', () => {
 
   let currentEtag = null
   let currentSize = null
+  let currentChecksums = null
   let pendingOpenBuffer = null
   let frameReady = false
   let loaded = false
   let isDirty = false
   let readyWatchdog = null
   let openWatchdog = null
+  let saveWatchdog = null
   let requestSaveInFlight = false
   let saveRequestPending = false
   let saveQueueRunning = false
   let pendingSaveBatch = null
+  const customSaveTimeoutMs = Number(root.dataset.saveTimeoutMs || 0)
 
   const davBase = `${generateRemoteUrl('dav')}/files/${encodeURIComponent(userId)}`
 
@@ -302,6 +406,33 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
+  function clearSaveWatchdog() {
+    if (saveWatchdog !== null) {
+      window.clearTimeout(saveWatchdog)
+      saveWatchdog = null
+    }
+  }
+
+  function armSaveWatchdog() {
+    clearSaveWatchdog()
+    const sizeBytes = Math.max(currentSize || 0, initialFileSize)
+    const timeoutMs =
+      Number.isFinite(customSaveTimeoutMs) && customSaveTimeoutMs > 0
+        ? customSaveTimeoutMs
+        : Math.min(120000, Math.max(20000, 20000 + Math.ceil(sizeBytes / (1024 * 1024)) * 1000))
+    saveWatchdog = window.setTimeout(() => {
+      saveWatchdog = null
+      if (!requestSaveInFlight) return
+      requestSaveInFlight = false
+      saveRequestPending = false
+      refreshModeUi()
+      if (statusEl) {
+        statusEl.textContent =
+          'Save did not complete — finish any active editor prompt and try Save again'
+      }
+    }, timeoutMs)
+  }
+
   function armOpenWatchdog() {
     clearOpenWatchdog()
     const sizeBytes = Math.max(currentSize || 0, initialFileSize)
@@ -376,6 +507,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   function releaseLockKeepalive() {
     pageHidden = true
+    claimChannelActive = false
     const fileIdToRelease = activeFileId
     const token = lockToken
     clearActiveLockState()
@@ -423,9 +555,11 @@ document.addEventListener('DOMContentLoaded', () => {
     const etagMatches = Boolean(latestMeta.etag && currentEtag && latestMeta.etag === currentEtag)
     const sizeMatches =
       currentSize === null || latestMeta.size === null || latestMeta.size === currentSize
+    const checksumsMatch =
+      !currentChecksums || !latestMeta.checksums || latestMeta.checksums === currentChecksums
 
     // Only attempt re-acquire on TTL expiry / bfcache restore (409) when the server file is unchanged.
-    if (httpStatus === 409 && etagMatches && sizeMatches && activeFileId) {
+    if (httpStatus === 409 && etagMatches && sizeMatches && checksumsMatch && activeFileId) {
       try {
         const res = await axios.post(
           generateUrl('/apps/opencadstudio/lock/{fileId}/acquire', { fileId: activeFileId }),
@@ -435,7 +569,17 @@ document.addEventListener('DOMContentLoaded', () => {
           const recheckMeta = await fetchPropfindMeta(davUrl)
           const recheckSizeOk =
             currentSize === null || recheckMeta.size === null || recheckMeta.size === currentSize
-          if (recheckMeta.etag && currentEtag && recheckMeta.etag === currentEtag && recheckSizeOk) {
+          const recheckChecksumsOk =
+            !currentChecksums ||
+            !recheckMeta.checksums ||
+            recheckMeta.checksums === currentChecksums
+          if (
+            recheckMeta.etag &&
+            currentEtag &&
+            recheckMeta.etag === currentEtag &&
+            recheckSizeOk &&
+            recheckChecksumsOk
+          ) {
             recordAcquiredLock(res.data)
             lockLost = false
             lockedBy = ''
@@ -506,6 +650,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   async function acquireInitialLock() {
+    await ensureUniqueTabId()
     if (effectiveReadOnly || !activeFileId) {
       lockReady = true
       refreshModeUi()
@@ -567,6 +712,9 @@ document.addEventListener('DOMContentLoaded', () => {
         effectiveReadOnly = false
         loaded = false
         isDirty = false
+        requestSaveInFlight = false
+        saveRequestPending = false
+        clearSaveWatchdog()
         lockReady = true
         startHeartbeat(res.data.heartbeatSeconds)
         refreshModeUi()
@@ -604,6 +752,7 @@ document.addEventListener('DOMContentLoaded', () => {
   async function handlePageShow(event) {
     if (!event?.persisted && !pageHidden) return
     pageHidden = false
+    claimChannelActive = true
     if (effectiveReadOnly || lockLost || lockReacquireInFlight || !activeFileId || lockToken) {
       return
     }
@@ -677,13 +826,16 @@ document.addEventListener('DOMContentLoaded', () => {
         },
       })
       let etag = res.headers?.etag || null
+      let checksums = null
       if (!etag || !activeFileId) {
         const meta = await fetchPropfindMeta(url)
         if (!etag) etag = meta.etag
         if (!activeFileId && meta.fileId) activeFileId = meta.fileId
+        checksums = meta.checksums
       }
       currentEtag = etag || null
       currentSize = res.data instanceof ArrayBuffer ? res.data.byteLength : null
+      currentChecksums = checksums
       pendingOpenBuffer = res.data
       if (statusEl && !frameReady) {
         statusEl.textContent = 'Initializing CAD engine…'
@@ -739,6 +891,7 @@ document.addEventListener('DOMContentLoaded', () => {
           etag,
           fileId: meta.fileId,
           size: meta.size ?? buffer.byteLength,
+          checksums: meta.checksums,
         }
       } catch (err) {
         if (err?.response?.status === 412 && attempt < 10) {
@@ -750,7 +903,7 @@ document.addEventListener('DOMContentLoaded', () => {
     throw new Error('Could not find an unused copy filename')
   }
 
-  async function adoptCopyTarget({ copyPath, etag, fileId, size }) {
+  async function adoptCopyTarget({ copyPath, etag, fileId, size, checksums }) {
     const oldFileId = activeFileId
     const oldToken = lockToken
     const nextName = copyPath.split('/').pop() || copyPath
@@ -759,6 +912,7 @@ document.addEventListener('DOMContentLoaded', () => {
     activeFileName = nextName
     currentEtag = etag || null
     currentSize = Number.isFinite(size) ? size : null
+    currentChecksums = checksums || null
     editingOriginalDwg = false
     lockLost = false
     lockedBy = ''
@@ -838,20 +992,60 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
+  async function verifyLockBeforePut() {
+    if (!activeFileId || !lockToken || effectiveReadOnly || lockLost) return false
+    try {
+      const res = await axios.post(
+        generateUrl('/apps/opencadstudio/lock/{fileId}/heartbeat', { fileId: activeFileId }),
+        { token: lockToken }
+      )
+      if (!res.data?.ok) {
+        await handleLostHeartbeat(409, res.data)
+        return !lockLost && Boolean(lockToken)
+      }
+      consecutiveHeartbeatFailures = 0
+      const expiresAtSec = Number(res.data.expiresAt || 0)
+      if (expiresAtSec > 0) {
+        lockExpiresAtMs = expiresAtSec * 1000
+      }
+      return true
+    } catch (err) {
+      const status = err?.response?.status
+      if (status === 401 || status === 403 || status === 404 || status === 409 || status === 423) {
+        await handleLostHeartbeat(status, err.response?.data)
+        return !lockLost && Boolean(lockToken)
+      }
+      if (lockExpiresAtMs > 0 && Date.now() >= lockExpiresAtMs) {
+        await handleLostHeartbeat(409, null)
+        return !lockLost && Boolean(lockToken)
+      }
+      return true
+    }
+  }
+
   async function executeSerializedSave(buffer, saveIds) {
     if (effectiveReadOnly) {
       if (statusEl) statusEl.textContent = 'View-only — edits cannot be saved'
       finishSaveIds(saveIds, false, { error: 'Read-only session' })
       return
     }
-    if (lockExpiresAtMs > 0 && Date.now() >= lockExpiresAtMs && lockToken) {
-      await handleLostHeartbeat(409, null)
+    if (
+      !saveCopyCheck?.checked &&
+      !editingOriginalDwg &&
+      !lockLost &&
+      activeFileId &&
+      lockToken &&
+      currentEtag &&
+      currentSize !== null
+    ) {
+      await verifyLockBeforePut()
     }
     const missingLock = !activeFileId || !lockToken
+    const missingMeta = !currentEtag || currentSize === null
     const forceCopy =
-      Boolean(saveCopyCheck?.checked) || editingOriginalDwg || lockLost || missingLock || !currentEtag
+      Boolean(saveCopyCheck?.checked) || editingOriginalDwg || lockLost || missingLock || missingMeta
     const wasMissingEtag =
-      !saveCopyCheck?.checked && !editingOriginalDwg && !lockLost && !missingLock && !currentEtag
+      !saveCopyCheck?.checked && !editingOriginalDwg && !lockLost && !missingLock && missingMeta
     if (statusEl) statusEl.textContent = 'Saving…'
 
     try {
@@ -873,20 +1067,23 @@ document.addEventListener('DOMContentLoaded', () => {
         'If-Match': currentEtag,
       }
       try {
-        if (currentSize !== null) {
-          const preMeta = await fetchPropfindMeta(url)
-          if (preMeta.size !== null && preMeta.size !== currentSize) {
-            const sizeConflictErr = new Error('File size changed on server')
-            sizeConflictErr.response = { status: 412 }
-            throw sizeConflictErr
-          }
+        const preMeta = await fetchPropfindMeta(url)
+        if (
+          (preMeta.size !== null && preMeta.size !== currentSize) ||
+          (currentChecksums && preMeta.checksums && preMeta.checksums !== currentChecksums)
+        ) {
+          const conflictErr = new Error('File changed on server')
+          conflictErr.response = { status: 412 }
+          throw conflictErr
         }
         const res = await axios.put(url, buffer, { headers })
         if (res.headers?.etag) {
           currentEtag = res.headers.etag
+          currentChecksums = null
         } else {
           const meta = await fetchPropfindMeta(url)
           currentEtag = meta.etag
+          currentChecksums = meta.checksums
         }
         currentSize = buffer.byteLength
         if (statusEl) statusEl.textContent = 'Saved'
@@ -948,6 +1145,7 @@ document.addEventListener('DOMContentLoaded', () => {
       return
     }
     requestSaveInFlight = true
+    armSaveWatchdog()
     if (statusEl) statusEl.textContent = 'Preparing save…'
     // Never pass explicit `format`: upstream patch uses format:None guard for web_save_in_flight.
     postToFrame('ocs:request-save')
@@ -1021,6 +1219,7 @@ document.addEventListener('DOMContentLoaded', () => {
         break
       case 'ocs:save': {
         requestSaveInFlight = false
+        clearSaveWatchdog()
         if (effectiveReadOnly) {
           if (statusEl) statusEl.textContent = 'View-only — edits cannot be saved'
           postToFrame('ocs:saved', { ok: false, saveId: data.saveId, error: 'Read-only session' })
@@ -1042,9 +1241,12 @@ document.addEventListener('DOMContentLoaded', () => {
       case 'ocs:error': {
         const code = data.code || 'editor_error'
         const msg = data.message || 'An error occurred inside Open CAD Studio.'
-        if (code === 'save_failed') {
+        if (code !== 'host_save_failed' && (requestSaveInFlight || saveRequestPending)) {
           requestSaveInFlight = false
           saveRequestPending = false
+          clearSaveWatchdog()
+          refreshModeUi()
+        } else if (code === 'save_failed') {
           refreshModeUi()
         }
         if (code === 'read_only') {
@@ -1105,7 +1307,10 @@ document.addEventListener('DOMContentLoaded', () => {
   })
 
   window.addEventListener('beforeunload', (e) => {
-    if (!effectiveReadOnly && (isDirty || saveQueueRunning || requestSaveInFlight)) {
+    if (
+      !effectiveReadOnly &&
+      (isDirty || saveQueueRunning || requestSaveInFlight || saveRequestPending)
+    ) {
       e.preventDefault()
       e.returnValue = ''
     }

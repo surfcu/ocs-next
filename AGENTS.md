@@ -22,7 +22,7 @@ Integrate **Open CAD Studio** (`HakanSeven12/OpenCADStudio`, Rust + `iced` + `wg
 - `docs/PHASE_2_REPORT.md` — Phase 2 safe save-back, TTL locking, Opus review resolutions, and verification report.
 - `docs/PHASE_3_REPORT.md` — Phase 3 large-drawing `20/50 MiB` profiling, configurable warning prompt, shortcut isolation, and hardening summary.
 - `docs/ROUNDTRIP_LOG.md` — Fixture & stress test log plus external desktop CAD `.dwg` `AUDIT`/`RECOVER` gate matrix.
-- `docs/UPSTREAM_ISSUES.md` — Root-cause `*D` dimension block findings and ready-to-file upstream issue drafts (`tests/fixtures/repro-shared-dim-block.dxf`).
+- `docs/UPSTREAM_ISSUES.md` — Root-cause `*D` dimension block findings and filed upstream Issue `#3022` & `?embed=1` PR `#3025` (`tests/fixtures/repro-shared-dim-block.dxf`).
 - `docs/RELEASE_BUMP_RUNBOOK.md` — Repeatable checklist for bumping `OCS_REF`, rebasing `patches/`, rebuilding WASM/JS assets, and running verification gates.
 - `docs/PRE_PHASE_2_OPUS_REVIEW.md` — Pre-Phase-2 Claude Opus 5.5 gate audit verdict, resolved blocker, and Phase 2–4 hardening checklist.
 - `docs/PHASE_3_OPUS_REVIEW.md` — Phase 2 & 3 Claude Opus 5.5 gate audit verdict (`APPROVED`), resolved `B1`/`L10` items, and Phase 4 hardening checklist.
@@ -34,5 +34,5 @@ Integrate **Open CAD Studio** (`HakanSeven12/OpenCADStudio`, Rust + `iced` + `wg
 - **Active Phase:** Phase 3 (Hardening & Upstream Collaboration) — Phase 0, Phase 1, Phase 2, and in-repo Phase 3 hardening tasks are complete (see `docs/PHASE_3_REPORT.md`); external gates remain before Phase 4.
 - **Next Immediate Tasks:**
   1. Run external desktop CAD (`AutoCAD`/`BricsCAD`/`ODA`) `AUDIT`/`RECOVER` matrix on round-tripped `.dwg` files (`docs/ROUNDTRIP_LOG.md §2`) before considering optional in-place `.dwg` saves.
-  2. File upstream issue draft (`docs/UPSTREAM_ISSUES.md §2` + `tests/fixtures/repro-shared-dim-block.dxf`) and `?embed=1` PR against `HakanSeven12/OpenCADStudio`.
+  2. Track upstream maintainer review/merge on `HakanSeven12/OpenCADStudio#3022` and `HakanSeven12/OpenCADStudio#3025`, then retire `patches/0001-web-embed-bridge.patch` on the next `OCS_REF` bump (`docs/RELEASE_BUMP_RUNBOOK.md`).
   3. Complete 1-month real-drawing dogfooding and evaluate optional sibling XREF/`.shx`/`.ctb` resolution (`ocs:fetch-relative`).

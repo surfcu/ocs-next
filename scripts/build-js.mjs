@@ -1,8 +1,10 @@
 import { build } from 'vite'
+import { rmSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+const watchMode = process.argv.includes('--watch')
 
 const targets = [
   {
@@ -27,8 +29,8 @@ const targets = [
   },
 ]
 
-for (const target of targets) {
-  await build({
+function buildConfigFor(target) {
+  return {
     configFile: false,
     root: rootDir,
     publicDir: false,
@@ -37,7 +39,8 @@ for (const target of targets) {
     },
     build: {
       outDir: 'js',
-      emptyOutDir: target.emptyOutDir,
+      emptyOutDir: watchMode ? false : target.emptyOutDir,
+      ...(watchMode ? { watch: {} } : {}),
       sourcemap: true,
       lib: {
         entry: target.entry,
@@ -51,5 +54,14 @@ for (const target of targets) {
         },
       },
     },
-  })
+  }
+}
+
+if (watchMode) {
+  rmSync(resolve(rootDir, 'js'), { recursive: true, force: true })
+  await Promise.all(targets.map((target) => build(buildConfigFor(target))))
+} else {
+  for (const target of targets) {
+    await build(buildConfigFor(target))
+  }
 }
