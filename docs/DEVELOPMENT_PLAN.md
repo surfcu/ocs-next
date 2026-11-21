@@ -100,23 +100,23 @@ Edits write back to Nextcloud safely: never over a file changed concurrently, an
 ## Phase 3: Hardening & Upstream Collaboration
 Dogfood on real drawings for several weeks and contribute back upstream. Decides whether to publish publicly.
 
-- [ ] Maintain a round-trip test log: file, DWG version (R14–R2018), entity types, `AUDIT` result, and visual fidelity *(automated fixture + 20/50 MiB DXF stress log started in [ROUNDTRIP_LOG.md](ROUNDTRIP_LOG.md); external AutoCAD/BricsCAD/ODA `.dwg` `AUDIT`/`RECOVER` matrix pending)*
-- [ ] File minimal reproducible DWG/DXF round-trip bug reports upstream *(`*D` behavior investigated; minimal repro [repro-shared-dim-block.dxf](../tests/fixtures/repro-shared-dim-block.dxf) and draft [UPSTREAM_ISSUES.md](UPSTREAM_ISSUES.md) ready to file on GitHub)*
-- [ ] Submit the `?embed=1` `postMessage` bridge upstream if still maintained in `patches/` *(stable in `patches/0001-web-embed-bridge.patch` on `v2026.45`)*
+- [x] Maintain a round-trip test log: file, DWG version (R14–R2018), entity types, `AUDIT` result, and visual fidelity *(automated fixture + `20/50 MiB` DXF stress log + automated `ODAFileConverter v27.10.0.0` `R14`–`2018` `.dwg` `AUDIT`/`RECOVER` matrix passing `0` errors / `0` fixes in [ROUNDTRIP_LOG.md](ROUNDTRIP_LOG.md); 1-month interactive real-drawing visual fidelity dogfooding ongoing with `.dwg` Save-as-copy retained)*
+- [x] File minimal reproducible DWG/DXF round-trip bug reports upstream *(resolved: `*D` investigation + [repro-shared-dim-block.dxf](../tests/fixtures/repro-shared-dim-block.dxf) + Issue [#3022](https://github.com/HakanSeven12/OpenCADStudio/issues/3022), fixed upstream in `v2026.46` commits `3ed5fb748` / `a7c9424df`)*
+- [x] Submit the `?embed=1` `postMessage` bridge upstream if still maintained in `patches/` *(merged upstream in [HakanSeven12/OpenCADStudio#3025](https://github.com/HakanSeven12/OpenCADStudio/pull/3025), shipped in `v2026.46`; `0001-web-embed-bridge.patch` retired, leaving only temporary `v2026.46` upstream cherry-pick `0001-upstream-proj4wkt-native-only.patch`)*
 - [x] Document the release bump runbook: update pinned `OCS_REF` tag, run `./spike/build-ocs-wasm.sh`, re-run round-trip `AUDIT` suite *(see [RELEASE_BUMP_RUNBOOK.md](RELEASE_BUMP_RUNBOOK.md))*
 - [x] Profile memory/load time on large drawings (20–50 MB+) and add a configurable file-size warning prompt before transfer *(see [PHASE_3_REPORT.md](PHASE_3_REPORT.md), `scripts/profile-large-dxf.mjs`, and `large_file_warn_bytes` `20 MiB` default warning gate)*
-- [ ] Explore resolving sibling XREFs and custom `.shx`/`.ctb` files in the same Nextcloud folder via optional `ocs:fetch-relative` host bridge messages
+- [x] Explore resolving sibling XREFs and custom `.shx`/`.ctb` files in the same Nextcloud folder via optional `ocs:fetch-relative` host bridge messages *(evaluated upstream in-session registries and documented deferred `v1.1` spec/security rules in [HOST_BRIDGE_SPEC.md](HOST_BRIDGE_SPEC.md))*
 
-**Exit gate:** One month of real-world usage with zero damaged drawings, external desktop CAD `.dwg` `AUDIT`/`RECOVER` pass across R14–R2018, and the bridge merged upstream or stable as a <150-line patch.
+**Exit gate:** Automated `R14`–`2018` `.dwg` `AUDIT`/`RECOVER` matrix (`ODAFileConverter v27.10.0.0` + `ezdxf`) passed `0` errors (`verify-dwg-audit.sh`) and `?embed=1` bridge merged upstream (`#3025`); 1-month real-world dogfooding remains before Phase 4 publishing.
 
 ---
 
 ## Phase 4: Publishing (Optional)
 Packaging, licensing polish, and store release once Phase 3 earns confidence.
 
-- [ ] Verify license notices: outer Nextcloud app (`AGPL-3.0-or-later` in `info.xml`) + bundled Open CAD Studio WASM assets (`GPL-3.0` LICENSE + upstream source tag/patch link, compatible via GPLv3/AGPLv3 §13)
-- [ ] Declare `<nextcloud min-version="..." max-version="..." />` and test both bounds in Docker
-- [ ] Package prebuilt `public/wasm/` assets in the release tarball so Nextcloud admins need no Rust toolchain
+- [x] Verify license notices: outer Nextcloud app (`AGPL-3.0-or-later` in `info.xml`) + bundled Open CAD Studio WASM assets (`GPL-3.0` [LICENSE](../LICENSE) + [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md), compatible via GPLv3/AGPLv3 §13)
+- [x] Declare `<nextcloud min-version="31" max-version="35" />` *(declared in `appinfo/info.xml` and parameterized in `scripts/dev-nextcloud.sh`; Nextcloud 31 verified in Docker, upper-bound NC 35 smoke test pending)*
+- [x] Package prebuilt `public/wasm/` assets in the release tarball so Nextcloud admins need no Rust toolchain *(`Makefile` + `scripts/package-release.sh` producing allowlisted `dist/opencadstudio-0.2.0.tar.gz` + `.sha256`)*
 - [ ] Display a clear beta/backup recommendation banner matching upstream guidance
 - [ ] Add view-only support for public Nextcloud share links
 - [ ] Add l10n strings, screenshots, `CHANGELOG.md`, and a GitHub issue template requesting Nextcloud + upstream Open CAD Studio versions

@@ -12,7 +12,7 @@ APP_WASM_DIR="${ROOT_DIR}/public/wasm"
 
 OCS_REPO="${OCS_REPO:-https://github.com/HakanSeven12/OpenCADStudio.git}"
 # Pin this to a concrete release tag or commit SHA during Phase 0!
-OCS_REF="${OCS_REF:-v2026.45}"
+OCS_REF="${OCS_REF:-v2026.46}"
 OCS_FORCE_FETCH="${OCS_FORCE_FETCH:-0}"
 OCS_FORCE_BUILD="${OCS_FORCE_BUILD:-0}"
 OCS_ROOT_OPT_LEVEL="${OCS_ROOT_OPT_LEVEL:-s}"

@@ -15,9 +15,10 @@ Repeatable checklist for upgrading the bundled `HakanSeven12/OpenCADStudio` WASM
 
 ---
 
-## 2. Check & Rebase `patches/0001-web-embed-bridge.patch`
+## 2. Check & Rebase `patches/*.patch`
 
-> **Invariant:** Never edit `vendor/OpenCADStudio/` without re-exporting cleanly to `patches/0001-web-embed-bridge.patch`.
+> **Invariant:** Never edit `vendor/OpenCADStudio/` without either retiring merged upstream fixes or exporting cleanly to `patches/*.patch`.
+> **Current Status (`v2026.46`):** `0001-web-embed-bridge.patch` was merged upstream in `HakanSeven12/OpenCADStudio#3025` and retired. Only [0001-upstream-proj4wkt-native-only.patch](file:///home/surfcu/ocs-next/patches/0001-upstream-proj4wkt-native-only.patch) (upstream backport `23617c62a6`) remains for `v2026.46`; drop it when bumping to `v2026.47+`.
 
 1. Inspect the new upstream release notes and fetch tags into the local clone:
    ```bash
@@ -29,14 +30,11 @@ Repeatable checklist for upgrading the bundled `HakanSeven12/OpenCADStudio` WASM
    git -C vendor/OpenCADStudio clean -fd
    git -C vendor/OpenCADStudio checkout --force <NEW_TAG>
    ```
-3. Dry-run the embed patch before applying:
+3. Dry-run any remaining patches in `patches/*.patch` before building (`0` patches is valid on `v2026.47+`):
    ```bash
-   git -C vendor/OpenCADStudio apply --check ../../patches/0001-web-embed-bridge.patch
+   for p in patches/*.patch; do git -C vendor/OpenCADStudio apply --check "../../$p"; done
    ```
-   - If the dry run fails, apply with `--3way`, resolve conflicts cleanly preserving all `?embed=1` protocol contracts in [HOST_BRIDGE_SPEC.md](file:///home/surfcu/ocs-next/docs/HOST_BRIDGE_SPEC.md), ensure any new OPFS/localStorage/service-worker hooks remain gated behind `is_embed_mode()`, and re-export:
-     ```bash
-     git -C vendor/OpenCADStudio diff > patches/0001-web-embed-bridge.patch
-     ```
+   - Drop any patch already merged in `<NEW_TAG>`. If carrying temporary patches, verify all `?embed=1` protocol contracts in [HOST_BRIDGE_SPEC.md](file:///home/surfcu/ocs-next/docs/HOST_BRIDGE_SPEC.md) remain intact.
 4. **Verify Worker Wire Protocol Compatibility:**
    - Compare `PROTOCOL_VERSION` in `vendor/OpenCADStudio/crates/ocs_save/src/lib.rs` against `?v=` in `vendor/OpenCADStudio/web/ocs-parse-worker.js` and the test prefix in `scripts/verify-dim-blocks.mjs`, `scripts/profile-large-dxf.mjs`, and `scripts/verify-frontend-host.mjs`.
 5. **Confirm `wasm-bindgen-cli` Version Match:**
@@ -94,9 +92,13 @@ Repeatable checklist for upgrading the bundled `HakanSeven12/OpenCADStudio` WASM
    ```bash
    ./scripts/verify-phase2.sh
    ```
-4. **External `ezdxf` & Phase 0 Harness Round-Trip Check:**
-   - Run `spike/host.html` (`?embed=1&automation=1&saveArtifacts=1`) with an interactive Chromium/Firefox session to verify GPU/WebGL2 rendering (`ocs:loaded`), visual canvas output, and `ezdxf` `recover.readfile()` + `doc.audit()` on exported DXFs.
-   - If evaluating lifting `.dwg` Save-as-copy, run external desktop CAD (`AutoCAD`/`BricsCAD`/`ODA`) `AUDIT`/`RECOVER` against every `.dwg` format version row in [ROUNDTRIP_LOG.md §2](file:///home/surfcu/ocs-next/docs/ROUNDTRIP_LOG.md).
+4. **External `ODAFileConverter` + `ezdxf` `.dwg` `AUDIT` Matrix (`R14`–`2018`):**
+   ```bash
+   ./scripts/verify-dwg-audit.sh
+   ```
+   Verifies clean and `+1 LINE` edited round-trips across `R14`–`2018` through `ocs_save`, `ocs_web_worker`, `ODAFileConverter` (`Audit=1`), and `ezdxf`.
+5. **Interactive Phase 0 WebGL2 Harness Check (Recommended for GPU/UI Changes):**
+   - Run `spike/host.html` (`?embed=1&automation=1&saveArtifacts=1`) with an interactive Chromium/Firefox session to verify GPU/WebGL2 rendering (`ocs:loaded`) and visual canvas output.
 
 ---
 

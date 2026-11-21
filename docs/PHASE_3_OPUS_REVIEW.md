@@ -60,19 +60,19 @@ Items **M1** and **M2** carry the highest priority before considering any option
   - **Follow-up note for Phase 4 docs:** Because Nginx `add_header` inside a nested `location` drops parent `server {}` `add_header` directives (including Nextcloud security headers), document repeating Nextcloud's security headers inside custom `location` blocks or using `more_set_headers`.
 
 ### Tracked Medium-Priority Items (`M1`–`M3`)
-- [ ] **M1 — Pre-`PUT` app-lock verification (`src/editor-host.js`):** Perform a synchronous `heartbeat` check right before an in-place `PUT` and treat `!ok` (or `409`/`423`) as `lockLost` (routing directly to Save as copy rather than relying solely on `If-Match` between 180s heartbeat ticks).
-- [ ] **M2 — Duplicate-tab `sessionStorage` `tabId` collision (`src/editor-host.js`, `LockService.php`):** Browser "Duplicate tab" clones `sessionStorage`, giving two live tabs the same `tabId`. Coordinate per-load ownership via `BroadcastChannel` or rotate token handling so a duplicated tab cannot silently displace the original live tab while keeping F5 page-reload continuity.
-- [ ] **M3 — Missing-`ETag` `PROPFIND` fallback policy (`src/editor-host.js`):** Re-evaluate whether a missing `ETag` header on WebDAV `GET`/`PUT` should leave `currentEtag = null` (forcing Save as copy) rather than issuing a follow-up `PROPFIND` that could race with a third-party write (balanced against proxies that strip `ETag` on `204 Created`).
+- [x] **M1 — Pre-`PUT` app-lock verification (`src/editor-host.js`):** Implemented `verifyLockBeforePut()` right before in-place `PUT` (treating `!ok`/`409`/`423` as `lockLost` and routing to Save as copy; commits `93d9980` / `871092e`).
+- [x] **M2 — Duplicate-tab `sessionStorage` `tabId` collision (`src/editor-host.js`, `LockService.php`):** Added `BroadcastChannel` per-load `tabId` claim deduplication so duplicated tabs rotate to a fresh `tabId` without silently displacing the live original tab (commit `93d9980`).
+- [x] **M3 — Missing-`ETag` `PROPFIND` fallback policy (`src/editor-host.js`):** Missing `ETag` on WebDAV `GET` or mismatched-size `PUT` now keeps `currentEtag = null` and falls back to Save as copy instead of adopting a potentially racy third-party `ETag` via `PROPFIND` (commit `871092e`).
 
 ### Tracked Low-Priority / Polish & Documentation Items (`L1`–`L9`)
-- [ ] **L1 — Affected-row check in `LockService::heartbeat()` (`lib/Service/LockService.php`):** Detect concurrent takeover/purge on `heartbeat` (taking care with MySQL returning `0` affected rows if `expires_at` equals the same Unix second; avoid false lock loss under fast repeated heartbeats).
-- [ ] **L2 — `createNew()` `nodeExists`/`newFile` TOCTOU (`lib/Controller/EditorController.php`):** Guard against `Folder::newFile()` overwriting an existing file created between `nodeExists()` and `newFile()`.
-- [ ] **L3 — Takeover warning for unsaved read-only edits (`src/editor-host.js`):** Prompt before reloading fresh bytes if a user edited locally in view-only mode and clicks **Take over editing**.
-- [ ] **L4 — In-flight `pageshow` re-acquire or missing `fileId` copy chain (`src/editor-host.js`):** Serialize or await `lockReacquireInFlight` in `executeSerializedSave` and investigate missing `fileId` metadata after copy creation.
-- [ ] **L5 — Abort/release orphan lock if initial WebDAV `GET` fails before `acquireInitialLock` finishes (`src/editor-host.js`).**
+- [x] **L1 — Affected-row check in `LockService::heartbeat()` (`lib/Service/LockService.php`):** Added atomic affected-row + same-second / active-holder verification (commit `93d9980`).
+- [x] **L2 — `createNew()` `nodeExists`/`newFile` TOCTOU (`lib/Controller/EditorController.php`):** Wrapped `createNew()` existence check + `newFile()` in `ILockingProvider::LOCK_EXCLUSIVE` (commit `871092e`).
+- [x] **L3 — Takeover warning for unsaved read-only edits (`src/editor-host.js`):** Tracks `viewOnlyDirty` and prompts `window.confirm()` before **Take over editing** discards local view-only edits (commit `871092e`).
+- [x] **L4 — In-flight `pageshow` re-acquire or missing `fileId` copy chain (`src/editor-host.js`):** Added `lostHeartbeatInFlight`, `lockStateEpoch`, and `lockReacquireInFlight` serialization guards (commits `93d9980` / `871092e`).
+- [x] **L5 — Abort/release orphan lock if initial WebDAV `GET` fails before `acquireInitialLock` finishes (`src/editor-host.js`):** Added `initialDownloadFailed` guard to release late-acquired locks immediately (commit `871092e`).
 - [ ] **L6 — Conflict modal reload option & iframe-focused `Escape` handling (`src/editor-host.js`, `templates/editor.php`).**
-- [ ] **L7 — Deduplicate nested timestamp copy suffixes (`buildCopyPath` producing `x (ts) (ts).dxf`).**
-- [ ] **L8 — Support `URL` objects (not only strings) in `OcsPatchedWorker` (`src/frame-boot.js`).**
+- [x] **L7 — Deduplicate nested timestamp copy suffixes (`buildCopyPath` producing `x (ts) (ts).dxf`):** Strips trailing timestamp suffix in `buildCopyPath()` before appending new timestamp (commit `871092e`).
+- [x] **L8 — Support `URL` objects (not only strings) in `OcsPatchedWorker` (`src/frame-boot.js`):** Handles `scriptURL.href` alongside string URLs (commit `871092e`).
 - [ ] **L9 — Minor doc reference cleanup:** Note exact migration filename [Version000200Date20261113213000.php](file:///home/surfcu/ocs-next/lib/Migration/Version000200Date20261113213000.php), [files-action.js](file:///home/surfcu/ocs-next/src/files-action.js) use of `fetch` + `requesttoken` CSRF header, and line-number drift in [PRE_PHASE_2_OPUS_REVIEW.md](file:///home/surfcu/ocs-next/docs/PRE_PHASE_2_OPUS_REVIEW.md).
 
 ---

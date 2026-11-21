@@ -1,0 +1,89 @@
+From 23617c62a62c1aea17c6755e28738f0cd6e9c95c Mon Sep 17 00:00:00 2001
+From: Hakan Seven <hakanseven8125@gmail.com>
+Date: Sun, 15 Nov 2026 22:33:49 +0300
+Subject: [PATCH] Web: keep proj4wkt native-only so the wasm app links
+
+proj4wkt always compiles a #[wasm_bindgen(start)] pub fn main on wasm32,
+which clashes with the app's main and fails wasm-bindgen. On the web, WKT
+naming an EPSG authority still resolves through the embedded registry;
+other WKT reports that the web needs an EPSG code.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Cargo.toml    |  8 +++++---
+ src/io/crs.rs | 18 ++++++++++++++----
+ 2 files changed, 19 insertions(+), 7 deletions(-)
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 6991ec79e..e83381214 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -56,10 +56,9 @@ flate2 = "1"
+ image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tiff", "webp", "gif"] }
+ hayro = "0.7.1"
+ kurbo = "0.13"
+-# Pure-Rust CRS resolution and projection for document GEODATA. Keep the
+-# embedded EPSG data and WKT parser on the same native/wasm path.
++# Pure-Rust CRS resolution and projection for document GEODATA. The embedded
++# EPSG data runs on native and wasm; the WKT parser is native-only (below).
+ proj4rs = { version = "0.3", default-features = false, features = ["crs-definitions", "wasm-strict"] }
+-proj4wkt = { version = "0.2", default-features = false, features = ["wasm-strict"] }
+ crs-definitions = "0.6"
+ # DWF/DWFx packages, their XPS pages and DWF/DGN underlay rasters.
+ zip = { version = "8", default-features = false, features = ["deflate"] }
+@@ -142,6 +141,9 @@ ureq = { version = "3", default-features = false, features = ["rustls", "platfor
+ # feature leaves usvg without text shaping, so every <text> was dropped. Named
+ # here only to switch the renderer's `svg-text` feature on (wgpu and tiny-skia).
+ iced_renderer = { git = "https://github.com/iced-rs/iced.git", rev = "23604ff22ab0aad9e00b9327cb7b8546ed84db39", features = ["svg-text"] }
++# WKT to PROJ for GEODATA without an EPSG authority. Native-only: on wasm the
++# crate always exports its own `main`, which breaks linking the web app.
++proj4wkt = { version = "0.2", default-features = false }
+ 
+ [target.'cfg(target_arch = "wasm32")'.dependencies]
+ ocs_plugin_api = { path = "crates/ocs_plugin_api" }
+diff --git a/src/io/crs.rs b/src/io/crs.rs
+index 2a019dd3b..58773f223 100644
+--- a/src/io/crs.rs
++++ b/src/io/crs.rs
+@@ -45,8 +45,7 @@ impl CrsDefinition {
+                 );
+             }
+         }
+-        let proj4 = proj4wkt::wkt_to_projstring(wkt)
+-            .map_err(|error| format!("Cannot parse the CRS WKT: {error}"))?;
++        let proj4 = wkt_to_proj4(wkt)?;
+         Self::from_parts(None, proj4, Some(wkt.to_string()))
+     }
+ 
+@@ -58,8 +57,7 @@ impl CrsDefinition {
+         if wkt.is_empty() {
+             return Err("The CRS WKT is empty".to_string());
+         }
+-        let proj4 = proj4wkt::wkt_to_projstring(wkt)
+-            .map_err(|error| format!("Cannot parse the CRS WKT: {error}"))?;
++        let proj4 = wkt_to_proj4(wkt)?;
+         Self::from_parts(root_epsg_code(wkt), proj4, Some(wkt.to_string()))
+     }
+ 
+@@ -568,6 +566,18 @@ fn crs_name(wkt: &str) -> Option<String> {
+     Some(rest[..end].trim().to_string()).filter(|name| !name.is_empty())
+ }
+ 
++#[cfg(not(target_arch = "wasm32"))]
++fn wkt_to_proj4(wkt: &str) -> Result<String, String> {
++    proj4wkt::wkt_to_projstring(wkt).map_err(|error| format!("Cannot parse the CRS WKT: {error}"))
++}
++
++/// The WKT parser cannot link into the web build; WKT naming an EPSG
++/// authority still resolves through the embedded registry.
++#[cfg(target_arch = "wasm32")]
++fn wkt_to_proj4(_wkt: &str) -> Result<String, String> {
++    Err("WKT without an EPSG authority is not supported on the web; use an EPSG code".to_string())
++}
++
+ /// The EPSG AUTHORITY/ID directly on the root WKT node. A nested GEOGCS
+ /// authority (even the common EPSG:4326 fallback) is not the root CRS code.
+ fn root_epsg_code(wkt: &str) -> Option<u16> {
+-- 
+2.53.0
+

@@ -31,8 +31,8 @@ Integrate **Open CAD Studio** (`HakanSeven12/OpenCADStudio`, Rust + `iced` + `wg
 - `appinfo/`, `lib/`, `templates/`, `src/` — Nextcloud app shell (`opencadstudio`).
 
 ## Current Status
-- **Active Phase:** Phase 3 (Hardening & Upstream Collaboration) — Phase 0, Phase 1, Phase 2, and in-repo Phase 3 hardening tasks are complete (see `docs/PHASE_3_REPORT.md`); external gates remain before Phase 4.
+- **Active Phase:** Phase 3 (Hardening & Upstream Collaboration) — Upstream `OCS_REF` bumped to `v2026.46` (`HakanSeven12/OpenCADStudio#3022` fixed and `#3025` `?embed=1` bridge merged upstream, retiring `0001-web-embed-bridge.patch`; carrying temporary `89`-line upstream `proj4wkt` `wasm32` link fix `patches/0001-upstream-proj4wkt-native-only.patch` until `v2026.47`), and the automated `ODAFileConverter v27.10.0.0` + `ezdxf` `R14`–`2018` `.dwg` `AUDIT` matrix (`scripts/verify-dwg-audit.sh`) passed (`22/22` with `0` errors / `0` fixes).
 - **Next Immediate Tasks:**
-  1. Run external desktop CAD (`AutoCAD`/`BricsCAD`/`ODA`) `AUDIT`/`RECOVER` matrix on round-tripped `.dwg` files (`docs/ROUNDTRIP_LOG.md §2`) before considering optional in-place `.dwg` saves.
-  2. Track upstream maintainer review/merge on `HakanSeven12/OpenCADStudio#3022` and `HakanSeven12/OpenCADStudio#3025`, then retire `patches/0001-web-embed-bridge.patch` on the next `OCS_REF` bump (`docs/RELEASE_BUMP_RUNBOOK.md`).
-  3. Complete 1-month real-drawing dogfooding and evaluate optional sibling XREF/`.shx`/`.ctb` resolution (`ocs:fetch-relative`).
+  1. Complete 1 month of real-drawing interactive dogfooding before considering relaxing `.dwg` **Save as copy** (currently intentionally retained) or implementing deferred `v1.1` `ocs:fetch-relative` (`docs/HOST_BRIDGE_SPEC.md`).
+  2. Drop `patches/0001-upstream-proj4wkt-native-only.patch` on the next `OCS_REF` bump (`v2026.47+`) via `docs/RELEASE_BUMP_RUNBOOK.md`.
+  3. Complete remaining Phase 4 App Store items (public share-link view-only support, beta/backup UI banner, l10n/`CHANGELOG.md`/screenshots, NC 35 upper-bound smoke run, and archive signing).

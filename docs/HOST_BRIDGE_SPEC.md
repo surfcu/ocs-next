@@ -58,9 +58,16 @@ Every message is a plain object carrying `source: 'opencadstudio-host'` (parent 
 | `save_failed` | `file.rs` | Serialization worker failed to encode `.dwg`/`.dxf` bytes |
 | `host_save_failed` | `host_bridge` / `file.rs` | Host acknowledged `ocs:saved` with `ok: false` |
 
-### Optional Phase 3 Extension (XREFs & Sibling Fonts)
-- **Iframe → Host:** `{ type: 'ocs:fetch-relative', requestId: string, relativePath: string }`
-- **Host → Iframe:** `{ type: 'ocs:relative-resource', requestId: string, ok: boolean, buffer?: ArrayBuffer }`
+### Deferred `v1.1` Extension (Evaluated): Sibling Asset Resolution (`ocs:fetch-relative`)
+- **Evaluation Finding:** Upstream `HakanSeven12/OpenCADStudio` (`v2026.46`) already ships `wasm32` in-session byte registries (`src/io/xref.rs` `register_source` capped at `SOURCE_CAP = 6`, `src/io/plot_style.rs` `register_session_table` + 8 built-in `.ctb` tables, `src/io/font_repo.rs` + bundled stroke/Noto fonts) populated via browser drag-and-drop / file picker.
+- **Proposed Protocol (if real-drawing dogfooding demonstrates manual drag-and-drop friction):**
+  - **Iframe → Host:** `{ type: 'ocs:fetch-relative', requestId: string, name: string, kind: 'xref' | 'shx' | 'ctb' | 'image' }`
+  - **Host → Iframe:** `{ type: 'ocs:relative-resource', requestId: string, ok: boolean, name?: string, buffer?: ArrayBuffer, error?: string }` *(with `buffer` transferred in `postMessage` transfer list on success)*
+- **Mandatory Host Security & Resource Rules:**
+  - Accept bare sibling filenames **only** (`name` must match the open drawing's folder; reject `/`, `\`, `..`, NUL bytes, and control characters to prevent path traversal).
+  - Enforce a cumulative session byte ceiling aligned with `large_file_warn_bytes` and `ocs_web_worker` WASM heap limits so multi-XREF loads cannot OOM low-RAM browser tabs.
+  - Disable `ocs:fetch-relative` entirely on single-file public share links (fail closed with `{ ok: false }`).
+- **Decision:** Deferred out of `v1` (`?embed=1` remains zero-patch upstream in `v2026.46`); any future `ocs:fetch-relative` work should land upstream in `HakanSeven12/OpenCADStudio` first rather than re-forking `patches/`.
 
 ---
 
@@ -73,7 +80,7 @@ When `embed=1` is active inside Open CAD Studio:
 
 ---
 
-## 4. Reference Rust Architecture (`patches/0001-web-embed-bridge.patch`)
+## 4. Upstream Reference Architecture (`HakanSeven12/OpenCADStudio` `v2026.46+`, PR `#3025`)
 
 Upstream Open CAD Studio already polls web queues every 50 ms via `Message::PollWebControl` in `src/app/view/mod.rs` and `src/app/update/mod.rs`. The `?embed=1` patch plugs cleanly into that existing architecture:
 

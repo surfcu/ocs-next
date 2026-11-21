@@ -3,11 +3,11 @@
 ## 1. Open CAD Studio WebAssembly Engine (`public/wasm/`)
 - **Upstream Project:** [HakanSeven12/OpenCADStudio](https://github.com/HakanSeven12/OpenCADStudio)
 - **License:** GNU General Public License v3.0 (`GPL-3.0`, compatible with `AGPL-3.0-or-later` under GPLv3 §13 / AGPLv3 §13)
-- **Pinned Upstream Release (`OCS_REF`):** `v2026.45` (`fb0a667e269b6c924233ecd450a11dd7cba40eea`, recorded in `public/wasm/asset-manifest.json`)
-- **Applied Integration Patch:** `patches/0001-web-embed-bridge.patch` in the `ocs-next` source repository (submitted upstream as [HakanSeven12/OpenCADStudio#3025](https://github.com/HakanSeven12/OpenCADStudio/pull/3025))
+- **Pinned Upstream Release (`OCS_REF`):** `v2026.46` (`8b4d27046040b27eb07d3faed7b7472bd7bdaea9`, recorded in `public/wasm/asset-manifest.json`)
+- **Applied Integration Patch:** None for the `?embed=1` host bridge ([HakanSeven12/OpenCADStudio#3025](https://github.com/HakanSeven12/OpenCADStudio/pull/3025) merged in `v2026.46`); `patches/0001-upstream-proj4wkt-native-only.patch` backports upstream commit [`23617c62a6`](https://github.com/HakanSeven12/OpenCADStudio/commit/23617c62a62c1aea17c6755e28738f0cd6e9c95c) to fix `v2026.46` `wasm32` linking.
 
 ### Obtaining Complete Corresponding Source & Rebuilding
-The prebuilt WebAssembly and worker assets under `public/wasm/` are compiled directly from the upstream `HakanSeven12/OpenCADStudio` Rust workspace at the exact commit recorded in `public/wasm/asset-manifest.json`, with only `patches/0001-web-embed-bridge.patch` applied via `./spike/build-ocs-wasm.sh --install-app` in the `ocs-next` source repository:
+The prebuilt WebAssembly and worker assets under `public/wasm/` are compiled directly from the upstream `HakanSeven12/OpenCADStudio` Rust workspace at the exact commit recorded in `public/wasm/asset-manifest.json`, with only `patches/` applied via `./spike/build-ocs-wasm.sh --install-app` in the `ocs-next` source repository:
 
 ```bash
 ./spike/build-ocs-wasm.sh --force-build --install-app

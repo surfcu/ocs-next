@@ -82,8 +82,26 @@ Verified in [editor-host.js](file:///home/surfcu/ocs-next/src/editor-host.js) an
 
 ---
 
-## 6. Remaining External Phase 3 Gates (Before Phase 4)
+## 6. Remaining External Phase 3 Gates (Updated 2026-11-22)
 
-1. **External Desktop CAD `.dwg` `AUDIT` / `RECOVER` Matrix ([ROUNDTRIP_LOG.md §2](file:///home/surfcu/ocs-next/docs/ROUNDTRIP_LOG.md)):** Run AutoCAD / BricsCAD / ODA checks across `R14`–`R2018` `.dwg` exports (`0` errors) before considering lifting the `.dwg` **Save as copy** invariant.
-2. **Track Upstream Review/Merge (Issue [#3022](https://github.com/HakanSeven12/OpenCADStudio/issues/3022) & PR [#3025](https://github.com/HakanSeven12/OpenCADStudio/pull/3025)):** Both Issue `#3022` and `?embed=1` Host Bridge PR `#3025` (`surfcu:feat/web-embed-host-bridge`, commit `de1b3f4f7c7a8cd75abd6041bd3d59ec3f5f412c`) are submitted against `HakanSeven12/OpenCADStudio` and awaiting maintainer review/merge; keep [0001-web-embed-bridge.patch](file:///home/surfcu/ocs-next/patches/0001-web-embed-bridge.patch) applied to pinned `v2026.45` until the next `OCS_REF` bump via [RELEASE_BUMP_RUNBOOK.md](file:///home/surfcu/ocs-next/docs/RELEASE_BUMP_RUNBOOK.md).
-3. **Multi-Week Real-Drawing Dogfooding & Optional Relative Asset Hook:** Complete 1 month of interactive real-drawing usage and evaluate whether sibling XREF/`.shx`/`.ctb` resolution (`ocs:fetch-relative`) is warranted.
+1. ~~**External Desktop CAD `.dwg` `AUDIT` / `RECOVER` Matrix ([ROUNDTRIP_LOG.md §2](file:///home/surfcu/ocs-next/docs/ROUNDTRIP_LOG.md)):**~~ **DONE (Automated Gate Passed).** Replaced manual placeholder with [verify-dwg-audit.sh](file:///home/surfcu/ocs-next/scripts/verify-dwg-audit.sh) (`ODAFileConverter v27.10.0.0` `Audit=1` + `ezdxf 1.4.5` + `ocs_web_worker` WASM re-parse across all 7 DWG versions `R14`–`2018`, clean + `+1 LINE` edit: `22/22` `0` errors / `0` fixes). Original `.dwg` **Save as copy** remains locked until 1-month real-drawing dogfooding finishes.
+2. ~~**Track Upstream Review/Merge (Issue [#3022](https://github.com/HakanSeven12/OpenCADStudio/issues/3022) & PR [#3025](https://github.com/HakanSeven12/OpenCADStudio/pull/3025)):**~~ **DONE (`v2026.46`).** Both Issue `#3022` and PR `#3025` merged/shipped in `v2026.46`, retiring `0001-web-embed-bridge.patch`; `OCS_REF` is updated in §7 below.
+3. **Multi-Week Real-Drawing Dogfooding (Remaining Gate):** Complete 1 month of interactive real-drawing usage on Nextcloud (`ocs:fetch-relative` evaluated and deferred to `v1.1` in [HOST_BRIDGE_SPEC.md](file:///home/surfcu/ocs-next/docs/HOST_BRIDGE_SPEC.md)).
+
+---
+
+## 7. `v2026.46` Upgrade, Patch Retirement, Automated ODA `.dwg` Audit & `ocs:fetch-relative` Closure (2026-11-22)
+
+- **Engine Bump (`v2026.45` -> `v2026.46`):**
+  - Pinned `OCS_REF=v2026.46` (`8b4d27046040b27eb07d3faed7b7472bd7bdaea9`, `workerVersion: 901105a55233`, `OpenCADStudio-fae9fabc04040613.js` + `OpenCADStudio-fe5fc50b7f2167a0_bg.wasm`).
+  - Retired `patches/0001-web-embed-bridge.patch` (`867` lines) — `?embed=1` host bridge shipped natively via upstream PR [#3025](https://github.com/HakanSeven12/OpenCADStudio/pull/3025) (`07e69d4cf`), and shared `*D<n>` dimension-block deduplication (#3022) shipped via `3ed5fb748` and `a7c9424df`.
+  - Temporary 89-line upstream cherry-pick [0001-upstream-proj4wkt-native-only.patch](file:///home/surfcu/ocs-next/patches/0001-upstream-proj4wkt-native-only.patch) (`23617c62a6`) fixes `v2026.46`'s `proj4wkt` duplicate-`main` `wasm32` link error (`v2026.47+` drops `patches/` to zero).
+- **`v2026.46` Worker Profiler & Fixture Verification:**
+  - `node scripts/verify-dim-blocks.mjs`: `5/5` fixtures passed (`v5 Ok`).
+  - `node scripts/profile-large-dxf.mjs`: `synthetic:20MiB` improved to `1,212.5 ms` (`6.50 -> 224.25 MiB`), `synthetic:50MiB` improved to `3,022.8 ms` (`6.50 -> 515.94 MiB`).
+- **Automated External CAD `.dwg` `AUDIT`/`RECOVER` Gate (`./scripts/verify-dwg-audit.sh`):**
+  - Tested `11` canonical DWG inputs across `R14` (`AC1014`), `2000` (`AC1015`), `2004` (`AC1018`), `2007` (`AC1021`), `2010` (`AC1024`), `2013` (`AC1027`, converted + raw), and `2018` (`AC1032`, including `page-setups-metric`, `embedded-image-print`, and `repro-shared-dim-block`) in both clean and `+1 LINE` edited states (`22` DWG round-trips).
+  - Result: **`22/22` passed** strict `ocs_web_worker` re-parse (`050000000000`), **`ODAFileConverter v27.10.0.0` (`Audit=1`)** produced `0` `.err` files, **`ezdxf 1.4.5`** `doc.audit()` + `recover.readfile()` reported **`0` errors and `0` fixes** across every output, and all `$ACADVER` headers, layouts, layers, and `+1 LINE` counts matched cleanly (see [ROUNDTRIP_LOG.md §2](file:///home/surfcu/ocs-next/docs/ROUNDTRIP_LOG.md)).
+- **Sibling XREF / `.shx` / `.ctb` Evaluation (`ocs:fetch-relative`):**
+  - Upstream `v2026.46` `wasm32` already supports in-session byte registries (`xref::register_source` with `SOURCE_CAP = 6`, `plot_style::register_session_table` + 8 built-in `.ctb` tables, `font_repo` bundled fonts) via browser drag-and-drop/file picker.
+  - Evaluated and deferred `v1.1` `ocs:fetch-relative` / `ocs:relative-resource` host-fetch specification (with bare-filename traversal rejection, byte-cap alignment with `large_file_warn_bytes`, and public-share disablement) in [HOST_BRIDGE_SPEC.md §2](file:///home/surfcu/ocs-next/docs/HOST_BRIDGE_SPEC.md).
