@@ -26,8 +26,11 @@ class RegisterMimeTypes implements IRepairStep {
     }
 
     public function run(IOutput $output): void {
-        $configDir = \OC::$SERVERROOT . '/config';
-        $distPath = \OC::$SERVERROOT . '/resources/config/mimetypemapping.dist.json';
+        $rawConfigDir = (property_exists(\OC::class, 'configDir') && is_string(\OC::$configDir) && \OC::$configDir !== '')
+            ? \OC::$configDir
+            : (\OC::$SERVERROOT . '/config');
+        $configDir = rtrim($rawConfigDir, '/\\');
+        $distPath = rtrim(\OC::$SERVERROOT, '/\\') . '/resources/config/mimetypemapping.dist.json';
         $dist = is_file($distPath)
             ? (json_decode((string)file_get_contents($distPath), true) ?: [])
             : [];
@@ -86,7 +89,9 @@ class RegisterMimeTypes implements IRepairStep {
         }
 
         $targetDir = dirname($path);
-        if ((is_file($path) && !is_writable($path)) || (!is_file($path) && !is_writable($targetDir))) {
+        $dirWritable = is_writable($targetDir);
+        $fileExists = is_file($path);
+        if (($fileExists && !is_writable($path) && !$dirWritable) || (!$fileExists && !$dirWritable)) {
             $output->info(
                 'Skipping automatic write to ' . basename($path) . ' (config directory is read-only); '
                 . 'merge config/mimetypemapping.sample.json manually if needed.'
@@ -95,9 +100,29 @@ class RegisterMimeTypes implements IRepairStep {
         }
 
         $encoded = json_encode($existing, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . PHP_EOL;
-        if (file_put_contents($path, $encoded) === false) {
-            $output->warning('Failed to update ' . $path);
-            return;
+        $wroteAtomically = false;
+        if ($dirWritable) {
+            $tmpPath = $targetDir . '/.' . basename($path) . '.ocs-tmp.' . getmypid() . '.' . bin2hex(random_bytes(4));
+            $existingPerms = $fileExists ? (@fileperms($path) & 0777) : null;
+            if (@file_put_contents($tmpPath, $encoded, LOCK_EX) !== false) {
+                if ($existingPerms !== null && $existingPerms > 0) {
+                    @chmod($tmpPath, $existingPerms);
+                }
+                if (@rename($tmpPath, $path)) {
+                    $wroteAtomically = true;
+                } else {
+                    @unlink($tmpPath);
+                }
+            } else {
+                @unlink($tmpPath);
+            }
+        }
+
+        if (!$wroteAtomically) {
+            if (!$fileExists || !is_writable($path) || file_put_contents($path, $encoded, LOCK_EX) === false) {
+                $output->warning('Failed to update ' . $path);
+                return;
+            }
         }
         $output->info('Updated ' . basename($path) . ' with Open CAD Studio CAD MIME entries.');
         $output->info(

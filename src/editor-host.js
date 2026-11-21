@@ -1,6 +1,6 @@
 /**
  * Outer Nextcloud host bridge (editor.php).
- * - Fetches drawing bytes via WebDAV GET and records ETag (with PROPFIND fallback).
+ * - Fetches drawing bytes via WebDAV GET and records ETag (falling back to copy-save if ETag is absent).
  * - Transfers ArrayBuffer into the isolated Open CAD Studio iframe via postMessage.
  * - Surfaces clear host error overlays for WebDAV, WebGL2/WASM, and corrupt drawing failures.
  * - Writes saves (Phase 2+) via mandatory If-Match WebDAV PUT or collision-safe Save as copy.
@@ -16,12 +16,17 @@ function encodeDavPath(relativePath) {
     .join('/')
 }
 
-function buildCopyPath(relativePath, attempt = 1) {
+function buildCopyPath(relativePath, attempt = 1, overrideExt = null) {
   const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
   const suffix = attempt > 1 ? `-${attempt}` : ''
+  const slash = relativePath.lastIndexOf('/')
   const dot = relativePath.lastIndexOf('.')
-  if (dot === -1) return `${relativePath} (${stamp}${suffix})`
-  return `${relativePath.slice(0, dot)} (${stamp}${suffix})${relativePath.slice(dot)}`
+  const hasExt = dot > slash + 1
+  const rawStem = hasExt ? relativePath.slice(0, dot) : relativePath
+  const origExt = hasExt ? relativePath.slice(dot) : ''
+  const cleanStem = rawStem.replace(/ \(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}(?:-\d+)?\)$/, '')
+  const finalExt = overrideExt ? `.${String(overrideExt).replace(/^\./, '')}` : origExt
+  return `${cleanStem} (${stamp}${suffix})${finalExt}`
 }
 
 function extractExtension(name) {
@@ -152,9 +157,8 @@ document.addEventListener('DOMContentLoaded', () => {
       : 20971520
   let lockedBy = root.dataset.lockedBy || ''
   let effectiveReadOnly = viewOnly || !canWrite || Boolean(lockedBy)
-  const expectedExt = extractExtension(originalFileName)
-  const isDwg = expectedExt === 'dwg'
-  let editingOriginalDwg = isDwg
+  let activeExt = extractExtension(originalFileName)
+  let editingOriginalDwg = activeExt === 'dwg'
   let lockLost = false
   let lockToken = null
   let lockHeartbeatTimer = null
@@ -162,6 +166,10 @@ document.addEventListener('DOMContentLoaded', () => {
   let canTakeOverLock = false
   let takeOverInFlight = false
   let lockReacquireInFlight = false
+  let lostHeartbeatInFlight = null
+  let lockStateEpoch = 0
+  let initialDownloadFailed = false
+  let viewOnlyDirty = false
   let pageHidden = false
   let lockExpiresAtMs = 0
   let consecutiveHeartbeatFailures = 0
@@ -253,6 +261,7 @@ document.addEventListener('DOMContentLoaded', () => {
   const statusEl = document.getElementById('ocs-status')
   const takeOverBtn = document.getElementById('ocs-takeover-btn')
   const saveCopyWrap = document.getElementById('ocs-save-copy-wrap')
+  const saveDxfBtn = document.getElementById('ocs-save-dxf-btn')
   const saveBtn = document.getElementById('ocs-save-btn')
   const saveCopyCheck = document.getElementById('ocs-save-as-copy')
   const saveCopyLabel = document.getElementById('ocs-save-copy-label')
@@ -286,6 +295,7 @@ document.addEventListener('DOMContentLoaded', () => {
   let saveWatchdog = null
   let requestSaveInFlight = false
   let saveRequestPending = false
+  let pendingSaveFormat = null
   let saveQueueRunning = false
   let pendingSaveBatch = null
   const customSaveTimeoutMs = Number(root.dataset.saveTimeoutMs || 0)
@@ -320,6 +330,10 @@ document.addEventListener('DOMContentLoaded', () => {
         saveCopyCheck.checked = false
         saveCopyCheck.disabled = true
       }
+      if (saveDxfBtn) {
+        saveDxfBtn.hidden = true
+        saveDxfBtn.disabled = true
+      }
       if (saveBtn) {
         saveBtn.hidden = true
         saveBtn.disabled = true
@@ -347,9 +361,14 @@ document.addEventListener('DOMContentLoaded', () => {
       } else {
         saveCopyCheck.disabled = false
         if (saveCopyLabel) {
-          saveCopyLabel.textContent = isDwg ? 'Save as new copy' : 'Save as copy'
+          saveCopyLabel.textContent = activeExt === 'dwg' ? 'Save as new copy' : 'Save as copy'
         }
       }
+    }
+    if (saveDxfBtn) {
+      const showDxfCopy = activeExt === 'dwg'
+      saveDxfBtn.hidden = !showDxfCopy
+      saveDxfBtn.disabled = !showDxfCopy || !loaded || saveQueueRunning || lockReacquireInFlight
     }
     if (saveBtn) {
       saveBtn.hidden = false
@@ -425,6 +444,7 @@ document.addEventListener('DOMContentLoaded', () => {
       if (!requestSaveInFlight) return
       requestSaveInFlight = false
       saveRequestPending = false
+      pendingSaveFormat = null
       refreshModeUi()
       if (statusEl) {
         statusEl.textContent =
@@ -479,6 +499,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   function recordAcquiredLock(data) {
+    lockStateEpoch += 1
     lockToken = data.token
     const expiresAtSec = Number(data?.expiresAt || 0)
     const ttlSec = Number(data?.ttlSeconds || 900)
@@ -487,6 +508,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   function clearActiveLockState() {
+    lockStateEpoch += 1
     clearHeartbeat()
     lockToken = null
     lockExpiresAtMs = 0
@@ -536,8 +558,20 @@ document.addEventListener('DOMContentLoaded', () => {
     return data?.holderDisplayName || data?.holderUid || 'another user'
   }
 
-  async function handleLostHeartbeat(httpStatus, data) {
+  function handleLostHeartbeat(httpStatus, data) {
+    if (lostHeartbeatInFlight) {
+      return lostHeartbeatInFlight
+    }
+    lostHeartbeatInFlight = runLostHeartbeat(httpStatus, data).finally(() => {
+      lostHeartbeatInFlight = null
+    })
+    return lostHeartbeatInFlight
+  }
+
+  async function runLostHeartbeat(httpStatus, data) {
     clearActiveLockState()
+    const targetFileId = activeFileId
+    const epochAtStart = lockStateEpoch
     if (httpStatus === 401 || httpStatus === 403 || httpStatus === 404) {
       lockLost = true
       refreshModeUi()
@@ -552,6 +586,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const davUrl = `${davBase}/${encodeDavPath(activeRelativePath)}`
     const latestMeta = await fetchPropfindMeta(davUrl)
+    if (pageHidden || activeFileId !== targetFileId || lockStateEpoch !== epochAtStart) {
+      return
+    }
     const etagMatches = Boolean(latestMeta.etag && currentEtag && latestMeta.etag === currentEtag)
     const sizeMatches =
       currentSize === null || latestMeta.size === null || latestMeta.size === currentSize
@@ -559,14 +596,22 @@ document.addEventListener('DOMContentLoaded', () => {
       !currentChecksums || !latestMeta.checksums || latestMeta.checksums === currentChecksums
 
     // Only attempt re-acquire on TTL expiry / bfcache restore (409) when the server file is unchanged.
-    if (httpStatus === 409 && etagMatches && sizeMatches && checksumsMatch && activeFileId) {
+    if (httpStatus === 409 && etagMatches && sizeMatches && checksumsMatch && targetFileId) {
       try {
         const res = await axios.post(
-          generateUrl('/apps/opencadstudio/lock/{fileId}/acquire', { fileId: activeFileId }),
+          generateUrl('/apps/opencadstudio/lock/{fileId}/acquire', { fileId: targetFileId }),
           { tabId }
         )
         if (res.data?.acquired && res.data?.token) {
+          if (pageHidden || activeFileId !== targetFileId || lockStateEpoch !== epochAtStart) {
+            await releaseLockById(targetFileId, res.data.token)
+            return
+          }
           const recheckMeta = await fetchPropfindMeta(davUrl)
+          if (pageHidden || activeFileId !== targetFileId || lockStateEpoch !== epochAtStart) {
+            await releaseLockById(targetFileId, res.data.token)
+            return
+          }
           const recheckSizeOk =
             currentSize === null || recheckMeta.size === null || recheckMeta.size === currentSize
           const recheckChecksumsOk =
@@ -587,7 +632,7 @@ document.addEventListener('DOMContentLoaded', () => {
             refreshModeUi()
             return
           }
-          await releaseLockById(activeFileId, res.data.token)
+          await releaseLockById(targetFileId, res.data.token)
         } else if (res.data) {
           lockedBy = formatContentionLabel(res.data)
         }
@@ -600,6 +645,9 @@ document.addEventListener('DOMContentLoaded', () => {
       lockedBy = formatContentionLabel(data)
     }
 
+    if (pageHidden || activeFileId !== targetFileId || lockStateEpoch !== epochAtStart) {
+      return
+    }
     lockLost = true
     refreshModeUi()
     if (statusEl) {
@@ -663,6 +711,10 @@ document.addEventListener('DOMContentLoaded', () => {
         { tabId }
       )
       if (res.data?.acquired && res.data?.token) {
+        if (initialDownloadFailed || pageHidden) {
+          await releaseLockById(activeFileId, res.data.token)
+          return
+        }
         recordAcquiredLock(res.data)
         canTakeOverLock = false
         startHeartbeat(res.data.heartbeatSeconds)
@@ -696,6 +748,15 @@ document.addEventListener('DOMContentLoaded', () => {
 
   async function takeOverLock() {
     if (!canTakeOverLock || !activeFileId || takeOverInFlight) return
+    if (
+      viewOnlyDirty &&
+      typeof window.confirm === 'function' &&
+      !window.confirm(
+        'Taking over editing will reload the latest drawing from Nextcloud and discard unsaved changes made in View-only mode. Continue?'
+      )
+    ) {
+      return
+    }
     takeOverInFlight = true
     refreshModeUi()
     if (statusEl) statusEl.textContent = 'Taking over edit lock…'
@@ -712,8 +773,11 @@ document.addEventListener('DOMContentLoaded', () => {
         effectiveReadOnly = false
         loaded = false
         isDirty = false
+        viewOnlyDirty = false
+        initialDownloadFailed = false
         requestSaveInFlight = false
         saveRequestPending = false
+        pendingSaveFormat = null
         clearSaveWatchdog()
         lockReady = true
         startHeartbeat(res.data.heartbeatSeconds)
@@ -753,6 +817,9 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!event?.persisted && !pageHidden) return
     pageHidden = false
     claimChannelActive = true
+    if (lostHeartbeatInFlight) {
+      await lostHeartbeatInFlight
+    }
     if (effectiveReadOnly || lockLost || lockReacquireInFlight || !activeFileId || lockToken) {
       return
     }
@@ -825,23 +892,24 @@ document.addEventListener('DOMContentLoaded', () => {
           }
         },
       })
-      let etag = res.headers?.etag || null
-      let checksums = null
-      if (!etag || !activeFileId) {
+      const etag = res.headers?.etag || null
+      if (!activeFileId) {
         const meta = await fetchPropfindMeta(url)
-        if (!etag) etag = meta.etag
-        if (!activeFileId && meta.fileId) activeFileId = meta.fileId
-        checksums = meta.checksums
+        if (meta.fileId) activeFileId = meta.fileId
       }
-      currentEtag = etag || null
+      initialDownloadFailed = false
+      currentEtag = etag
       currentSize = res.data instanceof ArrayBuffer ? res.data.byteLength : null
-      currentChecksums = checksums
+      currentChecksums = null
       pendingOpenBuffer = res.data
       if (statusEl && !frameReady) {
         statusEl.textContent = 'Initializing CAD engine…'
       }
       tryPushDrawing()
     } catch (err) {
+      if (!loaded) {
+        initialDownloadFailed = true
+      }
       clearReadyWatchdog()
       if (activeFileId && lockToken) {
         const token = lockToken
@@ -872,9 +940,9 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
-  async function putCopySafely(basePath, buffer) {
+  async function putCopySafely(basePath, buffer, overrideExt = null) {
     for (let attempt = 1; attempt <= 10; attempt++) {
-      const copyPath = buildCopyPath(basePath, attempt)
+      const copyPath = buildCopyPath(basePath, attempt, overrideExt)
       const copyUrl = `${davBase}/${encodeDavPath(copyPath)}`
       try {
         const res = await axios.put(copyUrl, buffer, {
@@ -885,13 +953,15 @@ document.addEventListener('DOMContentLoaded', () => {
         })
         let etag = res.headers?.etag || null
         const meta = await fetchPropfindMeta(copyUrl)
-        if (!etag) etag = meta.etag
+        if (!etag && meta.size === buffer.byteLength) {
+          etag = meta.etag
+        }
         return {
           copyPath,
           etag,
           fileId: meta.fileId,
           size: meta.size ?? buffer.byteLength,
-          checksums: meta.checksums,
+          checksums: meta.size === buffer.byteLength ? meta.checksums : null,
         }
       } catch (err) {
         if (err?.response?.status === 412 && attempt < 10) {
@@ -910,6 +980,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     activeRelativePath = copyPath
     activeFileName = nextName
+    activeExt = extractExtension(nextName) || activeExt
     currentEtag = etag || null
     currentSize = Number.isFinite(size) ? size : null
     currentChecksums = checksums || null
@@ -993,6 +1064,9 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   async function verifyLockBeforePut() {
+    if (lostHeartbeatInFlight) {
+      await lostHeartbeatInFlight
+    }
     if (!activeFileId || !lockToken || effectiveReadOnly || lockLost) return false
     try {
       const res = await axios.post(
@@ -1023,13 +1097,18 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
-  async function executeSerializedSave(buffer, saveIds) {
+  async function executeSerializedSave(buffer, saveIds, saveFormat) {
     if (effectiveReadOnly) {
       if (statusEl) statusEl.textContent = 'View-only — edits cannot be saved'
       finishSaveIds(saveIds, false, { error: 'Read-only session' })
       return
     }
+    if (lostHeartbeatInFlight) {
+      await lostHeartbeatInFlight
+    }
+    const crossFormatCopy = Boolean(saveFormat && saveFormat !== activeExt)
     if (
+      !crossFormatCopy &&
       !saveCopyCheck?.checked &&
       !editingOriginalDwg &&
       !lockLost &&
@@ -1043,14 +1122,28 @@ document.addEventListener('DOMContentLoaded', () => {
     const missingLock = !activeFileId || !lockToken
     const missingMeta = !currentEtag || currentSize === null
     const forceCopy =
-      Boolean(saveCopyCheck?.checked) || editingOriginalDwg || lockLost || missingLock || missingMeta
+      crossFormatCopy ||
+      Boolean(saveCopyCheck?.checked) ||
+      editingOriginalDwg ||
+      lockLost ||
+      missingLock ||
+      missingMeta
     const wasMissingEtag =
-      !saveCopyCheck?.checked && !editingOriginalDwg && !lockLost && !missingLock && missingMeta
+      !crossFormatCopy &&
+      !saveCopyCheck?.checked &&
+      !editingOriginalDwg &&
+      !lockLost &&
+      !missingLock &&
+      missingMeta
     if (statusEl) statusEl.textContent = 'Saving…'
 
     try {
       if (forceCopy) {
-        const adopted = await putCopySafely(activeRelativePath, buffer)
+        const adopted = await putCopySafely(
+          activeRelativePath,
+          buffer,
+          crossFormatCopy ? saveFormat : null
+        )
         await adoptCopyTarget(adopted)
         if (statusEl) {
           statusEl.textContent = wasMissingEtag
@@ -1082,8 +1175,13 @@ document.addEventListener('DOMContentLoaded', () => {
           currentChecksums = null
         } else {
           const meta = await fetchPropfindMeta(url)
-          currentEtag = meta.etag
-          currentChecksums = meta.checksums
+          if (meta.size === buffer.byteLength) {
+            currentEtag = meta.etag
+            currentChecksums = meta.checksums
+          } else {
+            currentEtag = null
+            currentChecksums = null
+          }
         }
         currentSize = buffer.byteLength
         if (statusEl) statusEl.textContent = 'Saved'
@@ -1126,37 +1224,49 @@ document.addEventListener('DOMContentLoaded', () => {
       while (pendingSaveBatch) {
         const batch = pendingSaveBatch
         pendingSaveBatch = null
-        await executeSerializedSave(batch.buffer, batch.saveIds)
+        await executeSerializedSave(batch.buffer, batch.saveIds, batch.format)
       }
     } finally {
       saveQueueRunning = false
       refreshModeUi()
       if (saveRequestPending && !effectiveReadOnly && loaded && !requestSaveInFlight) {
+        const fmt = pendingSaveFormat
         saveRequestPending = false
-        requestSaveFromFrame()
+        pendingSaveFormat = null
+        requestSaveFromFrame(fmt)
       }
     }
   }
 
-  function requestSaveFromFrame() {
+  function requestSaveFromFrame(explicitFormat = null) {
     if (effectiveReadOnly || !loaded) return
     if (saveQueueRunning || requestSaveInFlight) {
       saveRequestPending = true
+      if (explicitFormat) {
+        pendingSaveFormat = explicitFormat
+      }
       return
     }
     requestSaveInFlight = true
     armSaveWatchdog()
-    if (statusEl) statusEl.textContent = 'Preparing save…'
-    // Never pass explicit `format`: upstream patch uses format:None guard for web_save_in_flight.
-    postToFrame('ocs:request-save')
+    if (statusEl) {
+      statusEl.textContent = explicitFormat === 'dxf' ? 'Preparing .dxf copy…' : 'Preparing save…'
+    }
+    // Never pass `format` on normal saves: upstream patch uses format:None guard for web_save_in_flight.
+    if (explicitFormat) {
+      postToFrame('ocs:request-save', { format: explicitFormat })
+    } else {
+      postToFrame('ocs:request-save')
+    }
   }
 
-  function enqueueSavePayload(buffer, saveId) {
+  function enqueueSavePayload(buffer, saveId, format) {
     if (pendingSaveBatch) {
       pendingSaveBatch.buffer = buffer
+      pendingSaveBatch.format = format
       pendingSaveBatch.saveIds.push(saveId)
     } else {
-      pendingSaveBatch = { buffer, saveIds: [saveId] }
+      pendingSaveBatch = { buffer, saveIds: [saveId], format }
     }
     drainSaveQueue()
   }
@@ -1210,6 +1320,7 @@ document.addEventListener('DOMContentLoaded', () => {
         break
       case 'ocs:dirty':
         if (effectiveReadOnly) {
+          viewOnlyDirty = Boolean(data.dirty)
           if (data.dirty && statusEl) {
             statusEl.textContent = 'View-only — edits cannot be saved'
           }
@@ -1225,17 +1336,19 @@ document.addEventListener('DOMContentLoaded', () => {
           postToFrame('ocs:saved', { ok: false, saveId: data.saveId, error: 'Read-only session' })
           break
         }
-        const expectedFmt = isDwg ? 'dwg' : 'dxf'
+        const expectedFmt = activeExt === 'dwg' ? 'dwg' : 'dxf'
         const payloadExt = extractExtension(data.name)
         const formatValid = data.format === 'dxf' || data.format === 'dwg'
-        const formatMatches = data.format === expectedFmt && (!payloadExt || payloadExt === expectedExt)
+        const extConsistent = !payloadExt || payloadExt === data.format
+        const formatMatches =
+          extConsistent && (activeExt === 'dwg' ? formatValid : data.format === expectedFmt)
         if (!(data.buffer instanceof ArrayBuffer) || !formatValid || !formatMatches) {
           const msg = `Refused save: expected ${expectedFmt} payload.`
           if (statusEl) statusEl.textContent = msg
           postToFrame('ocs:saved', { ok: false, saveId: data.saveId, error: msg })
           break
         }
-        enqueueSavePayload(data.buffer, data.saveId)
+        enqueueSavePayload(data.buffer, data.saveId, data.format)
         break
       }
       case 'ocs:error': {
@@ -1244,6 +1357,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (code !== 'host_save_failed' && (requestSaveInFlight || saveRequestPending)) {
           requestSaveInFlight = false
           saveRequestPending = false
+          pendingSaveFormat = null
           clearSaveWatchdog()
           refreshModeUi()
         } else if (code === 'save_failed') {
@@ -1281,6 +1395,13 @@ document.addEventListener('DOMContentLoaded', () => {
   if (takeOverBtn) {
     takeOverBtn.addEventListener('click', () => {
       takeOverLock()
+    })
+  }
+
+  if (saveDxfBtn) {
+    saveDxfBtn.addEventListener('click', () => {
+      requestSaveFromFrame('dxf')
+      frame?.focus?.()
     })
   }
 

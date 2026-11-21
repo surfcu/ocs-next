@@ -2,7 +2,7 @@
 
 A thin, self-hosted Nextcloud integration (`opencadstudio`) that opens `.dwg` and `.dxf` files from **Nextcloud Files** inside a bundled WebAssembly build of [Open CAD Studio](https://github.com/HakanSeven12/OpenCADStudio) and writes edits back over WebDAV as new file versions—with **no server-side CAD converter or daemon**.
 
-> **Status:** **Phase 3 in-repo hardening complete** (external desktop `.dwg` `AUDIT`/`RECOVER` matrix & 1-month dogfooding gates remain before Phase 4). Editable `.dxf` sessions save in-place over WebDAV with mandatory `If-Match` ETag + pre-`PUT` size/checksum/lock verification, conflict prompts (`412`/`423` -> Save as copy + session target adoption), `900 s` TTL collaborative locks (`180 s` heartbeat, `ocs_file_locks` coordinates Open CAD Studio sessions while WebDAV `If-Match` + `files_versions` protects against external WebDAV writes), `+ New -> New DXF drawing`, configurable large-drawing confirmation (`large_file_warn_bytes`), and `files_versions` recovery; `.dwg` opens keep **Save as copy** locked until Phase 3 desktop CAD `AUDIT`/`RECOVER` gates pass. Always keep backups of production drawings.
+> **Status:** **Phase 3 in-repo hardening complete** (external desktop `.dwg` `AUDIT`/`RECOVER` matrix & 1-month dogfooding gates remain before Phase 4). Supports **Nextcloud 31–35**. Editable `.dxf` sessions save in-place over WebDAV with mandatory `If-Match` ETag + pre-`PUT` size/checksum/lock verification, conflict prompts (`412`/`423` -> Save as copy + session target adoption), `900 s` TTL collaborative locks (`180 s` heartbeat, `ocs_file_locks` coordinates Open CAD Studio sessions while WebDAV `If-Match` + `files_versions` protects against external WebDAV writes), `+ New -> New DXF drawing`, configurable large-drawing confirmation (`large_file_warn_bytes`), and `files_versions` recovery; `.dwg` opens keep **Save as copy** locked until Phase 3 desktop CAD `AUDIT`/`RECOVER` gates pass and also expose a one-click **Save copy as .dxf** escape hatch for lossless in-place editing. Always keep backups of production drawings.
 
 ---
 
@@ -85,16 +85,19 @@ Then open `http://localhost:8080/host.html`, pick a local `.dxf` or `.dwg`, push
    npm install
    npm run build
    ```
-3. Symlink or mount this directory into your Nextcloud `custom_apps/opencadstudio` folder and enable it:
+3. Package a clean release archive (`dist/opencadstudio-<version>.tar.gz`, excluding `vendor/`, `node_modules/`, `scripts/`, `spike/`, and `tests/`) and extract it into Nextcloud's `custom_apps/` directory:
    ```bash
+   make dist
+   tar -xzf dist/opencadstudio-0.2.0.tar.gz -C /path/to/nextcloud/custom_apps/
    php occ app:enable opencadstudio
    ```
+   *(Mounting or symlinking the raw git working tree directly into `custom_apps/opencadstudio` is intended **only** for local development containers via `./scripts/dev-nextcloud.sh`, never production servers.)*
 4. If `.dwg`/`.dxf` MIME types are unmapped in Nextcloud (missing from `mimetypemapping.dist.json`), merge [`config/mimetypemapping.sample.json`](config/mimetypemapping.sample.json) into Nextcloud's `config/mimetypemapping.json` and refresh MIME mappings:
    ```bash
    php occ maintenance:mimetype:update-js
    php occ maintenance:mimetype:update-db --repair-filecache
    ```
-   For local Nextcloud 31 Docker testing, run `./scripts/dev-nextcloud.sh up` (and `./scripts/verify-phase2.sh` to run the full Phase 2 suite, or `./scripts/dev-nextcloud.sh down` to clean up).
+   For local Nextcloud Docker testing (`OCS_NC_IMAGE=nextcloud:31-apache` through `nextcloud:35-apache`), run `./scripts/dev-nextcloud.sh up` (and `./scripts/verify-phase2.sh` to run the full integration suite, or `./scripts/dev-nextcloud.sh down` to clean up).
 
 ### Nginx Configuration
 Because [public/wasm/.htaccess](file:///home/surfcu/ocs-next/public/wasm/.htaccess) and repo-root [.htaccess](file:///home/surfcu/ocs-next/.htaccess) only apply to Apache, Nextcloud deployments behind **Nginx** must serve `.wasm` with `application/wasm`, compress static payloads, mark content-hashed `OpenCADStudio-*` bundles `immutable`, keep unhashed parser workers and app shell `js/`/`css/` assets `no-cache`, and block direct HTTP access to `asset-manifest.json`:
@@ -141,5 +144,5 @@ location ~ ^/(?:custom_apps|apps)/opencadstudio/public/wasm/(ocs-parse-worker\.j
 
 ## Licensing
 
-- **Nextcloud integration shell (`ocs-next`):** `AGPL-3.0-or-later`
-- **Open CAD Studio engine (`public/wasm/`):** `GPL-3.0` (upstream [HakanSeven12/OpenCADStudio](https://github.com/HakanSeven12/OpenCADStudio))
+- **Nextcloud integration shell (`ocs-next`):** `AGPL-3.0-or-later` (see [LICENSE](file:///home/surfcu/ocs-next/LICENSE))
+- **Open CAD Studio engine (`public/wasm/`):** `GPL-3.0` (upstream [HakanSeven12/OpenCADStudio](https://github.com/HakanSeven12/OpenCADStudio); see [THIRD_PARTY_NOTICES.md](file:///home/surfcu/ocs-next/THIRD_PARTY_NOTICES.md) for pinned commit and Complete Corresponding Source instructions)

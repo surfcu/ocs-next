@@ -70,7 +70,11 @@ Repeatable checklist for upgrading the bundled `HakanSeven12/OpenCADStudio` WASM
    npm run build
    ```
 4. When preparing a release commit/tarball:
-   - Bump `<version>` in `appinfo/info.xml` and `version` in `package.json`.
+   - Bump `<version>` in `appinfo/info.xml`, `version` in `package.json`, and the pinned `OCS_REF` commit in `THIRD_PARTY_NOTICES.md`.
+   - Build and self-verify the allowlisted release tarball (`dist/opencadstudio-<version>.tar.gz` + `.sha256`):
+     ```bash
+     make dist
+     ```
    - Inside Nextcloud, run `php occ upgrade` (or `php occ maintenance:repair`) and bump theming cachebuster if needed (`php occ config:app:set theming cachebuster --value=<N>`), noting that `.htaccess` already sets `Cache-Control: no-cache` on app `js/*.js` and `css/*.css` while hashed WASM binaries keep `max-age=31536000, immutable`.
 
 ---

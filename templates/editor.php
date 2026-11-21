@@ -38,6 +38,7 @@ declare(strict_types=1);
                 <input type="checkbox" id="ocs-save-as-copy">
                 <span id="ocs-save-copy-label">Save as copy (recommended for .dwg)</span>
             </label>
+            <button id="ocs-save-dxf-btn" type="button" class="ocs-save-dxf-btn" disabled hidden>Save copy as .dxf</button>
             <button id="ocs-save-btn" class="primary ocs-save-btn" disabled hidden>Save</button>
         </div>
         <div id="ocs-workspace" class="ocs-workspace">

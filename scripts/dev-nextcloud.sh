@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CONTAINER_NAME="${OCS_NC_CONTAINER:-ocs-nc-dev}"
-NC_IMAGE="${OCS_NC_IMAGE:-nextcloud:31-apache}"
+NC_IMAGE="${2:-${OCS_NC_IMAGE:-nextcloud:31-apache}}"
 NC_PORT="${OCS_NC_PORT:-8088}"
 NC_USER="${OCS_NC_USER:-admin}"
 NC_PASS="${OCS_NC_PASS:-adminpass123!}"

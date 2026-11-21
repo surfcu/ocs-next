@@ -37,10 +37,18 @@ function installAssetShims(wasmBaseUrl, metaUrlTemplate, workerVer) {
     window.Worker = class OcsPatchedWorker extends NativeWorker {
       constructor(scriptURL, options) {
         let resolved = scriptURL
-        if (typeof scriptURL === 'string') {
-          const clean = scriptURL.replace(/^\.\//, '')
-          if (/^ocs-parse-worker\.js(?:$|\?)/.test(clean)) {
-            const urlObj = new URL(clean, wasmBaseUrl)
+        const rawUrl =
+          typeof scriptURL === 'string'
+            ? scriptURL
+            : scriptURL && typeof scriptURL.href === 'string'
+              ? scriptURL.href
+              : null
+        if (rawUrl) {
+          const clean = rawUrl.replace(/^\.\//, '')
+          if (/(?:^|\/)ocs-parse-worker\.js(?:$|\?)/.test(clean)) {
+            const queryIdx = clean.indexOf('?')
+            const query = queryIdx >= 0 ? clean.slice(queryIdx) : ''
+            const urlObj = new URL(`ocs-parse-worker.js${query}`, wasmBaseUrl)
             if (workerVer) {
               urlObj.searchParams.set('b', workerVer)
             }

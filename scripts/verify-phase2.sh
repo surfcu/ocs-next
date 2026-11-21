@@ -94,6 +94,7 @@ PY
 }
 
 echo "=== 0. Running Phase 1 baseline checks ==="
+docker exec -u www-data "${CONTAINER_NAME}" php occ config:app:delete opencadstudio large_file_warn_bytes >/dev/null 2>&1 || true
 "${ROOT_DIR}/scripts/verify-phase1.sh"
 
 echo "=== 1. Checking manifest, pruned standalone files, and worker Cache-Control headers ==="
@@ -175,6 +176,7 @@ grep -q 'data-view-only="0"' "${TMP_DIR}/admin_dxf.html" || fail "Admin edit SSR
 grep -q 'id="ocs-conflict-modal"' "${TMP_DIR}/admin_dxf.html" || fail "Editor template missing #ocs-conflict-modal"
 grep -q 'id="ocs-takeover-btn"' "${TMP_DIR}/admin_dxf.html" || fail "Editor template missing #ocs-takeover-btn"
 grep -q 'id="ocs-save-copy-label"' "${TMP_DIR}/admin_dxf.html" || fail "Editor template missing #ocs-save-copy-label"
+grep -q 'id="ocs-save-dxf-btn"' "${TMP_DIR}/admin_dxf.html" || fail "Editor template missing #ocs-save-dxf-btn"
 ADMIN_TOKEN="$(extract_requesttoken "${TMP_DIR}/admin_dxf.html")"
 pass "Admin editable DXF SSR and modal markup verified (fileId=${DXF_ID})"
 
@@ -346,6 +348,26 @@ docker exec -u www-data "${CONTAINER_NAME}" php -r '
         fwrite(STDERR, "RegisterMimeTypes overwrote malformed JSON or missed warning\n");
         exit(1);
     }
+
+    $customCfgDir = sys_get_temp_dir() . "/ocs-cfgdir-" . bin2hex(random_bytes(4));
+    mkdir($customCfgDir, 0750, true);
+    $origCfgDir = \OC::$configDir;
+    try {
+        \OC::$configDir = $customCfgDir;
+        $step->run($out);
+        $customMap = json_decode(@file_get_contents($customCfgDir . "/mimetypemapping.json") ?: "{}", true);
+        $customAlias = json_decode(@file_get_contents($customCfgDir . "/mimetypealiases.json") ?: "{}", true);
+        $leftoverTmp = glob($customCfgDir . "/.*.tmp.*");
+        if (empty($customMap["dwg"]) || empty($customAlias["application/dxf"]) || !empty($leftoverTmp)) {
+            fwrite(STDERR, "RegisterMimeTypes failed custom OC::\$configDir or left temp files\n");
+            exit(1);
+        }
+    } finally {
+        \OC::$configDir = $origCfgDir;
+        @unlink($customCfgDir . "/mimetypemapping.json");
+        @unlink($customCfgDir . "/mimetypealiases.json");
+        @rmdir($customCfgDir);
+    }
 ' "${DXF_ID}"
 pass "Read-only GET expired lock check, heartbeat 409 purge, UTF-8 lock truncation, malformed MIME guard, and clean release verified"
 
@@ -499,22 +521,43 @@ echo "=== 7. Checking *D dimension block fixtures and large_file_warn_bytes SSR 
 "${NODE_BIN}" "${ROOT_DIR}/scripts/verify-dim-blocks.mjs"
 
 restore_warn_threshold() {
-    docker exec "${CONTAINER_NAME}" php occ config:app:delete opencadstudio large_file_warn_bytes >/dev/null 2>&1 || true
+    docker exec -u www-data "${CONTAINER_NAME}" php occ config:app:delete opencadstudio large_file_warn_bytes >/dev/null 2>&1 || true
 }
 trap 'restore_warn_threshold; rm -rf "${TMP_DIR}"' EXIT
 
-docker exec "${CONTAINER_NAME}" php occ config:app:set opencadstudio large_file_warn_bytes --value="1024" >/dev/null
-curl -sS -b "${ADMIN_JAR}" "${BASE_URL}/index.php/apps/opencadstudio/edit/${DXF_ID}" -o "${TMP_DIR}/edit_warn.html"
-grep -q 'data-warn-size-bytes="1024"' "${TMP_DIR}/edit_warn.html" || fail "Expected data-warn-size-bytes=\"1024\" when app config set"
+wait_for_warn_ssr() {
+    local expected="$1"
+    local out_file="$2"
+    for _ in 1 2 3 4 5; do
+        curl -sS -b "${ADMIN_JAR}" "${BASE_URL}/index.php/apps/opencadstudio/edit/${DXF_ID}" -o "${out_file}"
+        if grep -q "data-warn-size-bytes=\"${expected}\"" "${out_file}"; then
+            return 0
+        fi
+        sleep 1
+    done
+    fail "Expected data-warn-size-bytes=\"${expected}\" in SSR output"
+}
+
+restore_warn_threshold
+docker exec -u www-data "${CONTAINER_NAME}" php occ config:app:set -n opencadstudio large_file_warn_bytes --type=string --value="1024" >/dev/null
+wait_for_warn_ssr "1024" "${TMP_DIR}/edit_warn.html"
 grep -q 'data-deferred-src="1"' "${TMP_DIR}/edit_warn.html" || fail "Expected data-deferred-src=\"1\" on iframe above warn threshold"
 if grep -q 'id="ocs-size-modal"[^>]*hidden' "${TMP_DIR}/edit_warn.html"; then
     fail "Expected #ocs-size-modal without hidden when above warn threshold"
 fi
 restore_warn_threshold
 
-curl -sS -b "${ADMIN_JAR}" "${BASE_URL}/index.php/apps/opencadstudio/edit/${DXF_ID}" -o "${TMP_DIR}/edit_default.html"
-grep -q 'data-warn-size-bytes="20971520"' "${TMP_DIR}/edit_default.html" || fail "Expected default data-warn-size-bytes=\"20971520\""
+docker exec -u www-data "${CONTAINER_NAME}" php occ config:app:set -n opencadstudio large_file_warn_bytes --type=integer --value="2048" >/dev/null
+wait_for_warn_ssr "2048" "${TMP_DIR}/edit_warn_int.html"
+restore_warn_threshold
+
+wait_for_warn_ssr "20971520" "${TMP_DIR}/edit_default.html"
 grep -q 'id="ocs-size-modal"[^>]*hidden' "${TMP_DIR}/edit_default.html" || fail "Expected #ocs-size-modal hidden under default threshold"
-pass "large_file_warn_bytes SSR config toggles warning gate and deferred iframe cleanly"
+pass "large_file_warn_bytes SSR config (string & integer) toggles warning gate and deferred iframe cleanly"
+
+echo "=== 8. Checking allowlisted release tarball packaging (scripts/package-release.sh) ==="
+"${ROOT_DIR}/scripts/package-release.sh" >/dev/null
+(cd "${ROOT_DIR}/dist" && sha256sum -c opencadstudio-0.2.0.tar.gz.sha256 >/dev/null)
+pass "Release tarball dist/opencadstudio-0.2.0.tar.gz packaged and verified"
 
 echo "ALL PHASE 2 CLI CHECKS PASSED"

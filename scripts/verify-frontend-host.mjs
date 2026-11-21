@@ -365,15 +365,17 @@ async function runTestAFrameBootWorkerUrl() {
   await waitFor(() => fakeWin.Worker !== FakeWorker, 'frame-boot Worker shim install')
 
   new fakeWin.Worker('./ocs-parse-worker.js')
-  assert.equal(
-    spawnedWorkerUrls[0],
-    `${BASE_URL}/custom_apps/opencadstudio/public/wasm/ocs-parse-worker.js?b=${manifest.workerVersion}`
+  new fakeWin.Worker(
+    new URL('./ocs-parse-worker.js', `${BASE_URL}/custom_apps/opencadstudio/public/wasm/${manifest.js}`)
   )
+  new fakeWin.Worker('/index.php/apps/opencadstudio/ocs-parse-worker.js')
+  const expectedWorkerUrl = `${BASE_URL}/custom_apps/opencadstudio/public/wasm/ocs-parse-worker.js?b=${manifest.workerVersion}`
+  assert.deepEqual(spawnedWorkerUrls, [expectedWorkerUrl, expectedWorkerUrl, expectedWorkerUrl])
   assert(
     fetchUrls.includes('/index.php/apps/opencadstudio/meta/locale-labels.json'),
     `Expected meta URL rewrite in fetchUrls, got: ${fetchUrls.join(', ')}`
   )
-  pass(`Test A: js/frame-boot.js rewrites ocs-parse-worker.js with ?b=${manifest.workerVersion} and rewrites meta JSON`)
+  pass(`Test A: js/frame-boot.js rewrites string & URL ocs-parse-worker.js with ?b=${manifest.workerVersion} and rewrites meta JSON`)
 }
 
 async function runTestBNewDxfAndWasmWorker(adminClient, adminToken) {
@@ -679,15 +681,21 @@ async function mountEditorHost({
   editorHostCode,
   sessionStorageMap,
   broadcastChannelHub = null,
+  confirmImpl = null,
+  fetchInterceptor = null,
 }) {
   const docListeners = new Map()
   const winListeners = new Map()
   const intervals = new Set()
+  const intervalCallbacks = []
   const timeouts = new Set()
   const openedBroadcastChannels = []
   const outboundMessages = []
   const keepaliveRequests = []
   const fetchHistory = []
+  const confirmCalls = []
+  let currentConfirmImpl = confirmImpl
+  let currentFetchInterceptor = fetchInterceptor
 
   let currentHref = `${BASE_URL}${ssr.path}`
   let currentPathname = ssr.path
@@ -719,6 +727,7 @@ async function mountEditorHost({
     'ocs-save-copy-label': makeElement('ocs-save-copy-label', {
       textContent: 'Save as copy (recommended for .dwg)',
     }),
+    'ocs-save-dxf-btn': makeElement('ocs-save-dxf-btn', { hidden: true, disabled: true }),
     'ocs-save-btn': makeElement('ocs-save-btn', { hidden: true, disabled: true }),
     'ocs-host-error': makeElement('ocs-host-error', { hidden: true }),
     'ocs-host-error-title': makeElement('ocs-host-error-title'),
@@ -780,11 +789,25 @@ async function mountEditorHost({
       (typeof input === 'object' && input?.method) ||
       'GET'
     ).toUpperCase()
-    fetchHistory.push({ url: String(targetUrl), method: reqMethod })
+    const historyEntry = { url: String(targetUrl), method: reqMethod, completed: false }
+    fetchHistory.push(historyEntry)
     if (init && init.keepalive) {
       keepaliveRequests.push({ url: String(targetUrl), method: init.method, body: init.body })
     }
+    if (typeof currentFetchInterceptor === 'function') {
+      const synthetic = await currentFetchInterceptor({
+        url: String(targetUrl),
+        method: reqMethod,
+        input,
+        init,
+      })
+      if (synthetic) {
+        historyEntry.completed = true
+        return synthetic
+      }
+    }
     const resp = await client.fetch(input, init)
+    historyEntry.completed = true
     if (resp && typeof resp.arrayBuffer === 'function') {
       const origArrayBuffer = resp.arrayBuffer.bind(resp)
       Object.defineProperty(resp, 'arrayBuffer', {
@@ -822,6 +845,10 @@ async function mountEditorHost({
     ...(TabBroadcastChannel ? { BroadcastChannel: TabBroadcastChannel } : {}),
     OC: { config: { modRewriteWorking: false }, requestToken: ssr.requestToken },
     fetch: wrappedFetch,
+    confirm(msg) {
+      confirmCalls.push(String(msg))
+      return typeof currentConfirmImpl === 'function' ? Boolean(currentConfirmImpl(msg)) : true
+    },
     addEventListener(type, fn) {
       if (!winListeners.has(type)) winListeners.set(type, new Set())
       winListeners.get(type).add(fn)
@@ -841,10 +868,13 @@ async function mountEditorHost({
     setInterval(fn, ms) {
       const t = globalThis.setInterval(fn, ms)
       intervals.add(t)
+      intervalCallbacks.push({ timer: t, fn })
       return t
     },
     clearInterval(t) {
       intervals.delete(t)
+      const idx = intervalCallbacks.findIndex((item) => item.timer === t)
+      if (idx >= 0) intervalCallbacks.splice(idx, 1)
       return globalThis.clearInterval(t)
     },
   }
@@ -981,12 +1011,27 @@ async function mountEditorHost({
     openedBroadcastChannels.length = 0
   }
 
+  async function fireHeartbeatTick() {
+    const active = intervalCallbacks[intervalCallbacks.length - 1]
+    if (active && typeof active.fn === 'function') {
+      await active.fn()
+    }
+  }
+
   return {
     els,
     locationObj,
     outboundMessages,
     keepaliveRequests,
     fetchHistory,
+    confirmCalls,
+    setConfirmImpl(fn) {
+      currentConfirmImpl = fn
+    },
+    setFetchInterceptor(fn) {
+      currentFetchInterceptor = fn
+    },
+    fireHeartbeatTick,
     dispatchFromFrame,
     checkBeforeUnloadBlocked,
     dispatchWindowKeyDown,
@@ -1256,7 +1301,18 @@ async function main() {
     assert.equal(tab2.els['ocs-save-btn'].hidden, true)
 
     const prevOpenCount = tab2.outboundMessages.filter((m) => m.type === 'ocs:open').length
+    tab2.dispatchFromFrame({ type: 'ocs:dirty', dirty: true })
+    tab2.setConfirmImpl(() => false)
     await tab2.els['ocs-takeover-btn'].click()
+    assert.equal(tab2.confirmCalls.length, 1, 'Expected confirm prompt when view-only canvas has unsaved edits')
+    assert.equal(
+      tab2.els['ocs-mode-badge'].textContent,
+      'View-only (Locked by another tab)',
+      'Canceling confirm prompt must abort takeover'
+    )
+    tab2.setConfirmImpl(() => true)
+    await tab2.els['ocs-takeover-btn'].click()
+    assert.equal(tab2.confirmCalls.length, 2, 'Expected second confirm prompt on retry')
     const takeoverOpen = await waitFor(
       () => tab2.outboundMessages.filter((m) => m.type === 'ocs:open')[prevOpenCount],
       'Tab 2 editable ocs:open after takeover'
@@ -1433,16 +1489,39 @@ async function main() {
     assert.equal(inplaceAck.name, adoptedPath, 'Second Save must target adopted copy in-place')
     assert.equal(tab1.els['ocs-status'].textContent, 'Saved')
 
+    // Third save with explicit Save-as-copy checked must NOT nest timestamps (`x (ts1) (ts2).dxf`)
+    tab1.els['ocs-save-as-copy'].checked = true
+    await tab1.els['ocs-save-btn'].click()
+    tab1.dispatchFromFrame({
+      type: 'ocs:save',
+      saveId: 'save-adopted-copy2',
+      name: adoptedPath.split('/').pop(),
+      format: 'dxf',
+      buffer: Buffer.concat([v2DxfBytes, Buffer.from('\n999\nADOPTED_COPY2\n')]),
+    })
+    const copy2Ack = await waitFor(
+      () => tab1.outboundMessages.find((m) => m.type === 'ocs:saved' && m.saveId === 'save-adopted-copy2'),
+      'Copy-of-copy save ack'
+    )
+    assert.equal(copy2Ack.ok, true)
+    createdCopiesToDelete.push(copy2Ack.name)
+    assert.match(
+      copy2Ack.name,
+      /^CAD\/viewport_associations \(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}(?:-\d+)?\)\.dxf$/,
+      `Copy-of-copy must strip prior timestamp instead of nesting: ${copy2Ack.name}`
+    )
+    const adoptedFileId2 = Number(tab1.locationObj.pathname.split('/').pop())
+
     // Clean dirty flag & verify pagehide keepalive release
     tab1.dispatchFromFrame({ type: 'ocs:dirty', dirty: false })
     await tab1.triggerPageHide()
     assert(
-      tab1.keepaliveRequests.some((r) => r.url.includes(`/lock/${adoptedFileId}/release`)),
-      `Expected pagehide keepalive release for adopted fileId=${adoptedFileId}`
+      tab1.keepaliveRequests.some((r) => r.url.includes(`/lock/${adoptedFileId2}/release`)),
+      `Expected pagehide keepalive release for adopted fileId=${adoptedFileId2}`
     )
     tab1.destroy()
     tab1 = null
-    pass(`Test E: 412 modal -> Save as copy (${adoptedPath}, fileId=${adoptedFileId}) -> in-place second Save & pagehide release passed`)
+    pass(`Test E: 412 modal -> Save as copy (${adoptedPath}) -> in-place Save -> non-nested copy (${copy2Ack.name}) & pagehide release passed`)
 
     // Test F: Original .dwg locked Save as copy default leaves original untouched (Opus Item 6)
     const beforeDwgSha = sha256Hex(origDwgBytes)
@@ -1463,6 +1542,8 @@ async function main() {
     dwgTab.dispatchFromFrame({ type: 'ocs:loaded', name: openDwg.name, readOnly: false })
     assert.equal(dwgTab.els['ocs-save-as-copy'].checked, true)
     assert.equal(dwgTab.els['ocs-save-as-copy'].disabled, true)
+    assert.equal(dwgTab.els['ocs-save-dxf-btn'].hidden, false, 'Editable .dwg must show Save copy as .dxf button')
+    assert.equal(dwgTab.els['ocs-save-dxf-btn'].disabled, false)
     assert.equal(
       dwgTab.els['ocs-save-copy-label'].textContent,
       'Save as copy (required for original .dwg)'
@@ -1487,6 +1568,51 @@ async function main() {
     assert.equal(dwgTab.els['ocs-save-as-copy'].checked, false)
     assert.equal(dwgTab.els['ocs-save-as-copy'].disabled, false)
     assert.equal(dwgTab.els['ocs-save-copy-label'].textContent, 'Save as new copy')
+    assert.equal(dwgTab.els['ocs-save-dxf-btn'].hidden, false, 'Adopted .dwg copy still offers Save copy as .dxf')
+
+    // Click "Save copy as .dxf" escape hatch -> adopts .dxf copy -> subsequent Save updates .dxf in-place
+    const reqCountBeforeDxfExport = dwgTab.outboundMessages.filter((m) => m.type === 'ocs:request-save').length
+    await dwgTab.els['ocs-save-dxf-btn'].click()
+    const dxfExportReq = dwgTab.outboundMessages.filter((m) => m.type === 'ocs:request-save')[reqCountBeforeDxfExport]
+    assert(dxfExportReq, 'Expected ocs:request-save from Save copy as .dxf button')
+    assert.equal(dxfExportReq.format, 'dxf')
+    dwgTab.dispatchFromFrame({
+      type: 'ocs:save',
+      saveId: 'save-dwg-as-dxf',
+      name: 'page-setups-metric.dxf',
+      format: 'dxf',
+      buffer: origDxfBytes,
+    })
+    const dxfFromDwgAck = await waitFor(
+      () => dwgTab.outboundMessages.find((m) => m.type === 'ocs:saved' && m.saveId === 'save-dwg-as-dxf'),
+      '.dwg -> .dxf copy save ack'
+    )
+    assert.equal(dxfFromDwgAck.ok, true)
+    createdCopiesToDelete.push(dxfFromDwgAck.name)
+    assert.match(
+      dxfFromDwgAck.name,
+      /^CAD\/page-setups-metric \(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}(?:-\d+)?\)\.dxf$/,
+      `Expected clean .dxf copy path from .dwg session, got: ${dxfFromDwgAck.name}`
+    )
+    assert.equal(dwgTab.els['ocs-save-dxf-btn'].hidden, true, 'Save copy as .dxf hides once session adopts .dxf')
+    assert.equal(dwgTab.els['ocs-save-copy-label'].textContent, 'Save as copy')
+
+    await dwgTab.els['ocs-save-btn'].click()
+    const plainAfterDxfReq = dwgTab.outboundMessages.filter((m) => m.type === 'ocs:request-save').pop()
+    assert.equal('format' in plainAfterDxfReq, false, 'Subsequent plain Save must omit format')
+    dwgTab.dispatchFromFrame({
+      type: 'ocs:save',
+      saveId: 'save-dxf-after-dwg-inplace',
+      name: dxfFromDwgAck.name.split('/').pop(),
+      format: 'dxf',
+      buffer: Buffer.concat([origDxfBytes, Buffer.from('\n999\nDXF_FROM_DWG_EDIT\n')]),
+    })
+    const dxfAfterDwgInplaceAck = await waitFor(
+      () => dwgTab.outboundMessages.find((m) => m.type === 'ocs:saved' && m.saveId === 'save-dxf-after-dwg-inplace'),
+      'In-place save on adopted .dxf from .dwg'
+    )
+    assert.equal(dxfAfterDwgInplaceAck.ok, true)
+    assert.equal(dxfAfterDwgInplaceAck.name, dxfFromDwgAck.name, 'Adopted .dxf copy must save in-place')
 
     const afterDwgRes = await adminClient.davFetch(dwgMeta.davPath)
     const afterDwgBytes = Buffer.from(await afterDwgRes.arrayBuffer())
@@ -1494,7 +1620,7 @@ async function main() {
     await dwgTab.triggerPageHide()
     dwgTab.destroy()
     dwgTab = null
-    pass(`Test F: Original .dwg forced copy-save (${dwgAck.name}) left original untouched`)
+    pass(`Test F: Original .dwg forced copy-save (${dwgAck.name}) + Save copy as .dxf (${dxfFromDwgAck.name}) -> in-place .dxf passed`)
 
     // Test G: bfcache pagehide -> pageshow recovery (uncontended editable vs contended copy-only)
     const ssrG = await adminClient.getEditorSsr(dxfId)
@@ -1546,6 +1672,63 @@ async function main() {
     assert.equal(gInplaceAck.ok, true)
     assert.equal(gInplaceAck.name, 'CAD/viewport_associations.dxf')
     gTab.dispatchFromFrame({ type: 'ocs:dirty', dirty: false })
+
+    // G1b: Single-flight handleLostHeartbeat (#6) — concurrent 409 triggers must issue only ONE re-acquire
+    const tempRotRes = await adminClient.fetch(`/index.php/apps/opencadstudio/lock/${dxfId}/acquire`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        requesttoken: adminClient.requestToken,
+      },
+      body: JSON.stringify({ tabId: 'temp-expire-sim', force: true }),
+    })
+    const tempRotJson = await tempRotRes.json()
+    await adminClient
+      .fetch(`/index.php/apps/opencadstudio/lock/${dxfId}/release`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          requesttoken: adminClient.requestToken,
+        },
+        body: JSON.stringify({ token: tempRotJson.token }),
+      })
+      .then((r) => r.arrayBuffer())
+
+    const idxBeforeRace409 = gTab.fetchHistory.length
+    gTab.setFetchInterceptor(async ({ method }) => {
+      if (method === 'PROPFIND') {
+        await new Promise((r) => setTimeout(r, 50))
+      }
+      return null
+    })
+    const tickPromise = gTab.fireHeartbeatTick()
+    await new Promise((r) => setTimeout(r, 15))
+    await gTab.els['ocs-save-btn'].click()
+    gTab.dispatchFromFrame({
+      type: 'ocs:save',
+      saveId: 'save-singleflight-409',
+      name: 'viewport_associations.dxf',
+      format: 'dxf',
+      buffer: v2DxfBytes,
+    })
+    const singleflightAck = await waitFor(
+      () => gTab.outboundMessages.find((m) => m.type === 'ocs:saved' && m.saveId === 'save-singleflight-409'),
+      'Single-flight 409 recovery save ack'
+    )
+    await tickPromise
+    gTab.setFetchInterceptor(null)
+    assert.equal(singleflightAck.ok, true)
+    assert.equal(
+      singleflightAck.name,
+      'CAD/viewport_associations.dxf',
+      'Single-flight 409 recovery must preserve in-place save without token clobbering'
+    )
+    const race409AcquireCount = gTab.fetchHistory
+      .slice(idxBeforeRace409)
+      .filter((r) => r.method === 'POST' && r.url.includes(`/lock/${dxfId}/acquire`)).length
+    assert.equal(race409AcquireCount, 1, `Expected exactly 1 re-acquire POST during concurrent 409, got ${race409AcquireCount}`)
+    await gTab.fireHeartbeatTick()
+    assert.equal(gTab.els['ocs-mode-badge'].textContent, 'Editable', 'Retained lockToken must pass subsequent heartbeat')
 
     // G2: Contended bfcache hide -> editor2 acquires lock -> show enters Copy-only & saves a copy
     await gTab.triggerPageHide()
@@ -1713,7 +1896,44 @@ async function main() {
     } finally {
       wdTab.destroy()
     }
-    pass('Test H: large-drawing gate, deferred iframe load, Ctrl+S isolation, and save-watchdog recovery passed')
+
+    // L5 race check: initial WebDAV GET failing (404) before acquireInitialLock resolves must immediately release lock
+    const race404Ssr = { ...baseHSsr, deferredSrc: false }
+    const race404Tab = await mountEditorHost({
+      client: adminClient,
+      ssr: race404Ssr,
+      editorHostCode,
+      sessionStorageMap: new Map(),
+      broadcastChannelHub: bcHub,
+      fetchInterceptor: async ({ url, method }) => {
+        if (method === 'POST' && url.includes(`/lock/${dxfId}/acquire`)) {
+          await new Promise((r) => setTimeout(r, 70))
+          return null
+        }
+        if (method === 'GET' && url.endsWith('/CAD/viewport_associations.dxf')) {
+          return new Response('Not Found', { status: 404 })
+        }
+        return null
+      },
+    })
+    try {
+      await waitFor(
+        () =>
+          race404Tab.fetchHistory.some(
+            (r) => r.completed && r.method === 'POST' && r.url.includes(`/lock/${dxfId}/release`)
+          ),
+        'Late-acquired lock release after initial 404 download failure (L5)'
+      )
+      const ssrAfter404Race = await editor2Client.getEditorSsr(dxfId)
+      assert.equal(
+        ssrAfter404Race.dataset.lockedBy,
+        '',
+        'File must not remain locked after failed initial download'
+      )
+    } finally {
+      race404Tab.destroy()
+    }
+    pass('Test H: large-drawing gate, deferred iframe load, Ctrl+S isolation, save-watchdog, and L5 failed-open lock release passed')
 
     console.log('ALL FRONTEND HOST LIVE INTEGRATION TESTS PASSED')
   } finally {

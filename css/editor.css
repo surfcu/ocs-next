@@ -143,8 +143,15 @@
     white-space: nowrap;
 }
 
+.ocs-save-dxf-btn {
+    flex: 0 0 auto;
+    white-space: nowrap;
+    font-size: 12px;
+}
+
 .ocs-takeover-btn[hidden],
 .ocs-save-copy-wrap[hidden],
+.ocs-save-dxf-btn[hidden],
 .ocs-save-btn[hidden],
 .ocs-host-error[hidden],
 #ocs-conflict-modal[hidden],

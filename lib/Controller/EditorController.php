@@ -26,11 +26,14 @@ use OCP\Files\NotEnoughSpaceException;
 use OCP\Files\NotFoundException;
 use OCP\Files\NotPermittedException;
 use OCP\Files\StorageNotAvailableException;
-use OCP\IConfig;
+use OCP\IAppConfig;
 use OCP\IRequest;
 use OCP\IURLGenerator;
 use OCP\IUserSession;
+use OCP\Lock\ILockingProvider;
+use OCP\Lock\LockedException;
 use OCP\Util;
+use Psr\Log\LoggerInterface;
 
 class EditorController extends Controller {
     private const ALLOWED_META_FILES = [
@@ -48,7 +51,9 @@ class EditorController extends Controller {
         private IUserSession $userSession,
         private IURLGenerator $urlGenerator,
         private LockService $lockService,
-        private IConfig $config,
+        private IAppConfig $appConfig,
+        private ILockingProvider $lockingProvider,
+        private LoggerInterface $logger,
     ) {
         parent::__construct(Application::APP_ID, $request);
     }
@@ -151,11 +156,25 @@ class EditorController extends Controller {
         $lockedBy = $lockedByOther ? ($activeLock['holderDisplayName'] ?: $activeLock['holderUid']) : '';
 
         $fileSize = max(0, (int)$file->getSize());
-        $rawWarnBytes = trim((string)$this->config->getAppValue(
-            Application::APP_ID,
-            'large_file_warn_bytes',
-            (string)self::DEFAULT_LARGE_FILE_WARN_BYTES
-        ));
+        $rawWarnBytes = (string)self::DEFAULT_LARGE_FILE_WARN_BYTES;
+        try {
+            $valType = $this->appConfig->getValueType(Application::APP_ID, 'large_file_warn_bytes');
+            if ($valType === IAppConfig::VALUE_INT || $valType === IAppConfig::VALUE_FLOAT) {
+                $rawWarnBytes = (string)$this->appConfig->getValueInt(
+                    Application::APP_ID,
+                    'large_file_warn_bytes',
+                    self::DEFAULT_LARGE_FILE_WARN_BYTES
+                );
+            } else {
+                $rawWarnBytes = trim($this->appConfig->getValueString(
+                    Application::APP_ID,
+                    'large_file_warn_bytes',
+                    (string)self::DEFAULT_LARGE_FILE_WARN_BYTES
+                ));
+            }
+        } catch (\Throwable) {
+            $rawWarnBytes = (string)self::DEFAULT_LARGE_FILE_WARN_BYTES;
+        }
         $warnSizeBytes = (is_numeric($rawWarnBytes) && (int)$rawWarnBytes >= 0)
             ? (int)$rawWarnBytes
             : self::DEFAULT_LARGE_FILE_WARN_BYTES;
@@ -223,7 +242,11 @@ class EditorController extends Controller {
             return new JSONResponse(['error' => 'Permission denied'], Http::STATUS_FORBIDDEN);
         } catch (StorageNotAvailableException) {
             return new JSONResponse(['error' => 'Storage temporarily unavailable'], Http::STATUS_SERVICE_UNAVAILABLE);
-        } catch (\Throwable) {
+        } catch (\Throwable $e) {
+            $this->logger->error('Failed to resolve target directory in createNew', [
+                'app' => Application::APP_ID,
+                'exception' => $e,
+            ]);
             return new JSONResponse(['error' => 'Could not access target directory'], Http::STATUS_INTERNAL_SERVER_ERROR);
         }
 
@@ -272,16 +295,27 @@ class EditorController extends Controller {
             return new JSONResponse(['error' => 'Blank DXF template missing'], Http::STATUS_INTERNAL_SERVER_ERROR);
         }
 
+        $createExclusively = function (string $targetName) use ($folder, $bytes): File {
+            $lockKey = 'opencadstudio/create/' . $folder->getId() . '/' . hash('sha256', strtolower($targetName));
+            $this->lockingProvider->acquireLock($lockKey, ILockingProvider::LOCK_EXCLUSIVE, $targetName);
+            try {
+                if ($folder->nodeExists($targetName)) {
+                    throw new AlreadyExistsException('File already exists');
+                }
+                return $folder->newFile($targetName, $bytes);
+            } finally {
+                try {
+                    $this->lockingProvider->releaseLock($lockKey, ILockingProvider::LOCK_EXCLUSIVE);
+                } catch (\Throwable) {
+                    // Best-effort lock release
+                }
+            }
+        };
+
         $newFile = null;
         try {
             if ($explicitName !== null) {
-                if ($folder->nodeExists($explicitName)) {
-                    return new JSONResponse(
-                        ['error' => 'A file with that name already exists'],
-                        Http::STATUS_CONFLICT
-                    );
-                }
-                $newFile = $folder->newFile($explicitName, $bytes);
+                $newFile = $createExclusively($explicitName);
             } else {
                 for ($attempt = 1; $attempt <= 50; $attempt++) {
                     $candidate = $attempt === 1 ? 'Untitled.dxf' : "Untitled ({$attempt}).dxf";
@@ -289,14 +323,14 @@ class EditorController extends Controller {
                         continue;
                     }
                     try {
-                        $newFile = $folder->newFile($candidate, $bytes);
+                        $newFile = $createExclusively($candidate);
                         break;
-                    } catch (AlreadyExistsException) {
+                    } catch (AlreadyExistsException | LockedException) {
                         continue;
                     }
                 }
             }
-        } catch (AlreadyExistsException) {
+        } catch (AlreadyExistsException | LockedException) {
             return new JSONResponse(
                 ['error' => 'A file with that name already exists'],
                 Http::STATUS_CONFLICT
@@ -309,7 +343,11 @@ class EditorController extends Controller {
             return new JSONResponse(['error' => 'Permission denied'], Http::STATUS_FORBIDDEN);
         } catch (StorageNotAvailableException) {
             return new JSONResponse(['error' => 'Storage temporarily unavailable'], Http::STATUS_SERVICE_UNAVAILABLE);
-        } catch (\Throwable) {
+        } catch (\Throwable $e) {
+            $this->logger->error('Failed to create blank DXF drawing', [
+                'app' => Application::APP_ID,
+                'exception' => $e,
+            ]);
             return new JSONResponse(['error' => 'Failed to create DXF drawing'], Http::STATUS_INTERNAL_SERVER_ERROR);
         }
 
@@ -385,8 +423,10 @@ class EditorController extends Controller {
         $csp->addAllowedConnectDomain("'self'");
         $csp->addAllowedWorkerSrcDomain("'self'");
         $csp->addAllowedWorkerSrcDomain('blob:');
-        $csp->addAllowedChildSrcDomain("'self'");
-        $csp->addAllowedChildSrcDomain('blob:');
+        if (method_exists($csp, 'addAllowedChildSrcDomain')) {
+            $csp->addAllowedChildSrcDomain("'self'");
+            $csp->addAllowedChildSrcDomain('blob:');
+        }
         $csp->addAllowedStyleDomain("'self'");
         $csp->allowInlineStyle(true);
         $csp->addAllowedImageDomain("'self'");
