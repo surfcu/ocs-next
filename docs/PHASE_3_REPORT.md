@@ -105,3 +105,21 @@ Verified in [editor-host.js](file:///home/surfcu/ocs-next/src/editor-host.js) an
 - **Sibling XREF / `.shx` / `.ctb` Evaluation (`ocs:fetch-relative`):**
   - Upstream `v2026.46` `wasm32` already supports in-session byte registries (`xref::register_source` with `SOURCE_CAP = 6`, `plot_style::register_session_table` + 8 built-in `.ctb` tables, `font_repo` bundled fonts) via browser drag-and-drop/file picker.
   - Evaluated and deferred `v1.1` `ocs:fetch-relative` / `ocs:relative-resource` host-fetch specification (with bare-filename traversal rejection, byte-cap alignment with `large_file_warn_bytes`, and public-share disablement) in [HOST_BRIDGE_SPEC.md §2](file:///home/surfcu/ocs-next/docs/HOST_BRIDGE_SPEC.md).
+
+---
+
+## 8. Nextcloud 35 (`@nextcloud/files` v4.0) Compatibility & Dual-Version Verification (2026-11-22)
+
+- **Production Root Cause (Nextcloud `35.0.3.2` / `@nextcloud/files` v4.0):**
+  - `dist/files-main.js` reads file actions exclusively from `window._nc_files_scope.v4_0.fileActions` (a `Map`) and listens for `register:action` `CustomEvent`s on `window._nc_files_scope.v4_0.registry`, ignoring legacy `window._nc_fileactions`.
+  - `dist/files-init.js` creates `window._nc_files_scope.v4_0.newFileMenu` via `??=` and overwrites `window._nc_newfilemenu` with a `Proxy` wrapping it.
+- **Dual v3 + v4.0 Registration Fix ([files-action.js](file:///home/surfcu/ocs-next/src/files-action.js)):**
+  - Registers both legacy v3 (`registerFileAction` / `addNewFileMenuEntry` via `@nextcloud/files` `^3.9.0` for Nextcloud 31–32) and `window._nc_files_scope.v4_0` (`fileActions` `Map` + `newFileMenu` for Nextcloud 33–35).
+  - Leaves `v4_0.registry` `undefined` on early load (before `files-init.js` / `files-main.js`) so `@nextcloud/files` v4 lazily creates its `TypedEventTarget`; on late load, emits `CustomEvent('register:action', { detail: action })` via `dispatchTypedEvent` / `dispatchEvent`.
+  - Uses duck-typed `Map` checks (`has`, `set`, `values`) on `v4_0.fileActions`, checks `getEntryIndex('opencadstudio-new-dxf')` on both `v4_0.newFileMenu` and `window._nc_newfilemenu` to prevent `Duplicate entry` errors on late load, and supports both `iconSvgInline` and `iconClass` in `createV4NewFileMenu().validateEntry()`.
+- **Automated Regression & Dual-Version Live Results:**
+  - **JS Production Build (`node scripts/build-js.mjs`):** Exited `0` ([js/files-action.js](file:///home/surfcu/ocs-next/js/files-action.js) `158,962` B / `158.96 kB`, gzip `56.02 kB`).
+  - **Frontend Regression (`Test B0` in [verify-frontend-host.mjs](file:///home/surfcu/ocs-next/scripts/verify-frontend-host.mjs)):** Verified legacy v3 (`_nc_fileactions`, `_nc_newfilemenu`), v4.0 early load (`v4_0.fileActions` `Map`, `v4_0.registry === undefined`, `v4_0.newFileMenu`, post-`files-init.js` `Proxy` takeover with `iconSvgInline` + `iconClass` entries), v4.0 late load (`dispatchTypedEvent` `register:action`, strict `NewMenu` without `Duplicate entry`, re-run idempotency), and `dispatchEvent` fallback.
+  - **Live Nextcloud 35 (`nextcloud:35-apache`, Nextcloud `35.0.3.2`):** `./scripts/verify-phase2.sh` exited `0` (`ALL PHASE 1 CLI CHECKS PASSED`, `Test B0`, `ALL FRONTEND HOST LIVE INTEGRATION TESTS PASSED`, `ALL DIMENSION BLOCK & FIXTURE CHECKS PASSED`, `ALL PHASE 2 CLI CHECKS PASSED`).
+  - **Live Nextcloud 31 (`nextcloud:31-apache`, Nextcloud `31.0.14.1`):** `./scripts/verify-phase2.sh` exited `0` (`ALL PHASE 1 CLI CHECKS PASSED`, `Test B0`, `ALL FRONTEND HOST LIVE INTEGRATION TESTS PASSED`, `ALL DIMENSION BLOCK & FIXTURE CHECKS PASSED`, `ALL PHASE 2 CLI CHECKS PASSED`).
+  - **Release Archive (`make dist`):** Packaged `dist/opencadstudio-0.2.0.tar.gz` (`62M`, SHA-256 `fd766b0996f19c3c8120a956cd84e50b63804c71c714aeab2d79384dc7ff5f42`), verified with `sha256sum -c` and confirmed `opencadstudio/js/files-action.js` includes `_nc_files_scope` without trailing `sourceMappingURL`.

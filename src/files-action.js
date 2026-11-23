@@ -65,7 +65,39 @@ const definition = {
   },
 }
 
+function getV4FilesScope() {
+  if (typeof window === 'undefined') return null
+  window._nc_files_scope = window._nc_files_scope || {}
+  window._nc_files_scope.v4_0 = window._nc_files_scope.v4_0 || {}
+  return window._nc_files_scope.v4_0
+}
+
+function registerV4FileAction(action) {
+  const scope = getV4FilesScope()
+  if (!scope) return
+  if (
+    !scope.fileActions ||
+    typeof scope.fileActions.has !== 'function' ||
+    typeof scope.fileActions.set !== 'function' ||
+    typeof scope.fileActions.values !== 'function'
+  ) {
+    scope.fileActions = new Map()
+  }
+  if (scope.fileActions.has(action.id)) return
+  scope.fileActions.set(action.id, action)
+  const CustomEventCtor = typeof CustomEvent === 'function' ? CustomEvent : window?.CustomEvent
+  if (scope.registry && typeof CustomEventCtor === 'function') {
+    const ev = new CustomEventCtor('register:action', { detail: action })
+    if (typeof scope.registry.dispatchTypedEvent === 'function') {
+      scope.registry.dispatchTypedEvent('register:action', ev)
+    } else if (typeof scope.registry.dispatchEvent === 'function') {
+      scope.registry.dispatchEvent(ev)
+    }
+  }
+}
+
 registerFileAction(typeof FileAction === 'function' ? new FileAction(definition) : definition)
+registerV4FileAction(definition)
 
 function extractExistingNames(content) {
   if (!Array.isArray(content)) return []
@@ -335,20 +367,95 @@ function openNewDxfDialog(context, content) {
   }
 }
 
+function createV4NewFileMenu() {
+  const menu = {
+    _entries: [],
+    getEntries(context) {
+      return context
+        ? this._entries.filter((entry) => typeof entry.enabled !== 'function' || entry.enabled(context))
+        : this._entries
+    },
+    getEntryIndex(id) {
+      return this._entries.findIndex((entry) => entry.id === id)
+    },
+    validateEntry(entry) {
+      if (!(entry?.id && entry?.displayName && (entry?.iconSvgInline || entry?.iconClass) && entry?.handler)) {
+        throw new Error('Invalid entry')
+      }
+      if (typeof entry.id !== 'string' || typeof entry.displayName !== 'string') {
+        throw new Error('Invalid id or displayName property')
+      }
+      if (
+        (entry.iconClass && typeof entry.iconClass !== 'string') ||
+        (entry.iconSvgInline && typeof entry.iconSvgInline !== 'string')
+      ) {
+        throw new Error('Invalid icon provided')
+      }
+      if (entry.enabled !== undefined && typeof entry.enabled !== 'function') {
+        throw new Error('Invalid enabled property')
+      }
+      if (typeof entry.handler !== 'function') {
+        throw new Error('Invalid handler property')
+      }
+      if ('order' in entry && typeof entry.order !== 'number') {
+        throw new Error('Invalid order property')
+      }
+      if (this.getEntryIndex(entry.id) !== -1) {
+        throw new Error('Duplicate entry')
+      }
+    },
+    registerEntry(entry) {
+      this.validateEntry(entry)
+      entry.category = entry.category ?? (NewMenuEntryCategory?.CreateNew ?? 1)
+      this._entries.push(entry)
+    },
+    unregisterEntry(entry) {
+      const idx = typeof entry === 'string' ? this.getEntryIndex(entry) : this.getEntryIndex(entry?.id)
+      if (idx !== -1) {
+        this._entries.splice(idx, 1)
+      }
+    },
+  }
+  return menu
+}
+
+const newDxfEntry = {
+  id: 'opencadstudio-new-dxf',
+  category: NewMenuEntryCategory?.CreateNew ?? 1,
+  displayName: 'New DXF drawing',
+  iconSvgInline: CAD_ICON_SVG,
+  order: 50,
+  enabled: (context) => {
+    if (!context || typeof context.permissions !== 'number') return false
+    const createPerm = Permission?.CREATE ?? 4
+    return (context.permissions & createPerm) !== 0
+  },
+  handler: (context, content) => {
+    openNewDxfDialog(context, content)
+  },
+}
+
+const v4Scope = getV4FilesScope()
+if (v4Scope) {
+  if (!v4Scope.newFileMenu || typeof v4Scope.newFileMenu.registerEntry !== 'function') {
+    v4Scope.newFileMenu = createV4NewFileMenu()
+  }
+  const existingIdx =
+    typeof v4Scope.newFileMenu.getEntryIndex === 'function'
+      ? v4Scope.newFileMenu.getEntryIndex(newDxfEntry.id)
+      : -1
+  if (existingIdx === -1) {
+    v4Scope.newFileMenu.registerEntry(newDxfEntry)
+  }
+}
+
 if (typeof addNewFileMenuEntry === 'function') {
-  addNewFileMenuEntry({
-    id: 'opencadstudio-new-dxf',
-    category: NewMenuEntryCategory?.CreateNew ?? 1,
-    displayName: 'New DXF drawing',
-    iconSvgInline: CAD_ICON_SVG,
-    order: 50,
-    enabled: (context) => {
-      if (!context || typeof context.permissions !== 'number') return false
-      const createPerm = Permission?.CREATE ?? 4
-      return (context.permissions & createPerm) !== 0
-    },
-    handler: (context, content) => {
-      openNewDxfDialog(context, content)
-    },
-  })
+  const alreadyInLegacy =
+    typeof window !== 'undefined' &&
+    window._nc_newfilemenu &&
+    typeof window._nc_newfilemenu.getEntryIndex === 'function' &&
+    window._nc_newfilemenu.getEntryIndex(newDxfEntry.id) !== -1
+  if (!alreadyInLegacy) {
+    addNewFileMenuEntry(newDxfEntry)
+  }
 }

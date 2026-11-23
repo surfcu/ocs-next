@@ -378,6 +378,331 @@ async function runTestAFrameBootWorkerUrl() {
   pass(`Test A: js/frame-boot.js rewrites string & URL ocs-parse-worker.js with ?b=${manifest.workerVersion} and rewrites meta JSON`)
 }
 
+async function runTestB0FilesActionRegistration(adminToken) {
+  const filesActionCode = await readFile(resolve(ROOT_DIR, 'js/files-action.js'), 'utf8')
+
+  const makeStrictNewMenu = () => ({
+    _entries: [],
+    getEntries(context) {
+      return context
+        ? this._entries.filter((entry) => typeof entry.enabled !== 'function' || entry.enabled(context))
+        : this._entries
+    },
+    getEntryIndex(id) {
+      return this._entries.findIndex((entry) => entry.id === id)
+    },
+    validateEntry(entry) {
+      if (!(entry?.id && entry?.displayName && (entry?.iconSvgInline || entry?.iconClass) && entry?.handler)) {
+        throw new Error('Invalid entry')
+      }
+      if (typeof entry.id !== 'string' || typeof entry.displayName !== 'string') {
+        throw new Error('Invalid id or displayName property')
+      }
+      if (
+        (entry.iconClass && typeof entry.iconClass !== 'string') ||
+        (entry.iconSvgInline && typeof entry.iconSvgInline !== 'string')
+      ) {
+        throw new Error('Invalid icon provided')
+      }
+      if (entry.enabled !== undefined && typeof entry.enabled !== 'function') {
+        throw new Error('Invalid enabled property')
+      }
+      if (typeof entry.handler !== 'function') {
+        throw new Error('Invalid handler property')
+      }
+      if ('order' in entry && typeof entry.order !== 'number') {
+        throw new Error('Invalid order property')
+      }
+      if (this.getEntryIndex(entry.id) !== -1) {
+        throw new Error('Duplicate entry')
+      }
+    },
+    registerEntry(entry) {
+      this.validateEntry(entry)
+      entry.category = entry.category ?? 1
+      this._entries.push(entry)
+    },
+    unregisterEntry(entry) {
+      const idx = typeof entry === 'string' ? this.getEntryIndex(entry) : this.getEntryIndex(entry?.id)
+      if (idx !== -1) this._entries.splice(idx, 1)
+    },
+  })
+
+  const createFilesActionContext = (initialWin = {}) => {
+    const headAttrs = new Map([['data-requesttoken', adminToken]])
+    const headEl = {
+      dataset: { requesttoken: adminToken },
+      getAttribute: (k) => headAttrs.get(String(k)) ?? null,
+      setAttribute: (k, v) => headAttrs.set(String(k), String(v)),
+    }
+    const fakeDoc = {
+      head: headEl,
+      body: { appendChild() {}, querySelector: () => null },
+      activeElement: null,
+      documentElement: { lang: 'en', dir: 'ltr', dataset: { locale: 'en_US' } },
+      createElement: () => ({}),
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      getElementsByTagName: (tag) => (String(tag).toLowerCase() === 'head' ? [headEl] : []),
+      addEventListener() {},
+      removeEventListener() {},
+    }
+    const makeStorage = () => {
+      const map = new Map()
+      return {
+        getItem: (k) => (map.has(String(k)) ? map.get(String(k)) : null),
+        setItem: (k, v) => map.set(String(k), String(v)),
+        removeItem: (k) => map.delete(String(k)),
+        clear: () => map.clear(),
+      }
+    }
+    const localStorageStub = makeStorage()
+    const sessionStorageStub = makeStorage()
+    const fakeWin = {
+      location: {
+        origin: BASE_URL,
+        href: `${BASE_URL}/index.php/apps/files/`,
+        pathname: '/index.php/apps/files/',
+        protocol: new URL(BASE_URL).protocol,
+        host: new URL(BASE_URL).host,
+      },
+      _oc_webroot: '',
+      OC: {
+        requestToken: adminToken,
+        config: { modRewriteWorking: false },
+      },
+      localStorage: localStorageStub,
+      sessionStorage: sessionStorageStub,
+      btoa: globalThis.btoa,
+      atob: globalThis.atob,
+      fetch: async () => new Response('{}', { status: 200 }),
+      CustomEvent: globalThis.CustomEvent,
+      ...initialWin,
+    }
+    const ctx = vm.createContext({
+      window: fakeWin,
+      self: fakeWin,
+      document: fakeDoc,
+      location: fakeWin.location,
+      navigator: { languages: ['en-US'], language: 'en-US' },
+      OC: fakeWin.OC,
+      localStorage: localStorageStub,
+      sessionStorage: sessionStorageStub,
+      btoa: globalThis.btoa,
+      atob: globalThis.atob,
+      fetch: fakeWin.fetch,
+      CustomEvent: globalThis.CustomEvent,
+      console,
+      URL,
+      URLSearchParams,
+      Response,
+      Headers,
+      Set,
+      Map,
+      Proxy,
+      Intl,
+    })
+    return { fakeWin, ctx }
+  }
+
+  // Scenario 1: Legacy v3 + v4.0 early load (no pre-existing Nextcloud Files globals)
+  {
+    const { fakeWin, ctx } = createFilesActionContext()
+    vm.runInContext(filesActionCode, ctx, { filename: 'js/files-action.js' })
+
+    // v3 checks
+    assert(Array.isArray(fakeWin._nc_fileactions), 'Expected window._nc_fileactions array for NC 31-32')
+    const v3Action = fakeWin._nc_fileactions.find((a) => a.id === 'opencadstudio-open')
+    assert(v3Action, 'Expected opencadstudio-open in window._nc_fileactions')
+    assert.equal(v3Action.default, 'default')
+    assert.equal(v3Action.order, -50)
+    assert.equal(v3Action.displayName(), 'Open in Open CAD Studio')
+    assert(v3Action.iconSvgInline().includes('<svg'), 'Expected SVG icon from iconSvgInline()')
+    assert.equal(
+      v3Action.enabled([{ type: 'file', basename: 'plan.dwg', mime: 'image/vnd.dwg', fileid: 42 }]),
+      true
+    )
+    assert.equal(
+      v3Action.enabled([{ type: 'file', basename: 'plan.dxf', mime: 'application/octet-stream', fileid: 43 }]),
+      true
+    )
+    assert.equal(
+      v3Action.enabled([{ type: 'file', basename: 'readme.pdf', mime: 'application/pdf', fileid: 44 }]),
+      false
+    )
+    assert.equal(v3Action.enabled([{ type: 'folder', basename: 'plan.dxf', fileid: 45 }]), false)
+    assert.equal(
+      v3Action.enabled([
+        { type: 'file', basename: 'a.dwg', fileid: 46 },
+        { type: 'file', basename: 'b.dxf', fileid: 47 },
+      ]),
+      false
+    )
+    const v3ExecRes = await v3Action.exec({ type: 'file', basename: 'plan.dwg', fileid: 42 })
+    assert.equal(v3ExecRes, null)
+    assert(
+      fakeWin.location.href.includes('/apps/opencadstudio/edit/42'),
+      `Expected v3 exec redirect to edit/42, got: ${fakeWin.location.href}`
+    )
+
+    assert(fakeWin._nc_newfilemenu, 'Expected legacy window._nc_newfilemenu')
+    assert(
+      fakeWin._nc_newfilemenu.getEntries({ permissions: 4 }).some((e) => e.id === 'opencadstudio-new-dxf'),
+      'Expected opencadstudio-new-dxf in _nc_newfilemenu for CREATE permission'
+    )
+    assert.equal(
+      fakeWin._nc_newfilemenu.getEntries({ permissions: 1 }).some((e) => e.id === 'opencadstudio-new-dxf'),
+      false,
+      'Expected opencadstudio-new-dxf excluded from _nc_newfilemenu without CREATE permission'
+    )
+
+    // v4 early-load checks
+    const v4 = fakeWin._nc_files_scope?.v4_0
+    assert(v4, 'Expected window._nc_files_scope.v4_0')
+    assert(v4.fileActions instanceof Map, 'Expected v4_0.fileActions to be a Map')
+    const v4Action = v4.fileActions.get('opencadstudio-open')
+    assert(v4Action, 'Expected opencadstudio-open in v4_0.fileActions')
+    assert.equal(v4Action.default, 'default')
+    assert.equal(v4Action.order, -50)
+    assert.equal(
+      v4Action.enabled({ nodes: [{ type: 'file', basename: 'plan.dxf', mime: 'image/vnd.dxf', fileid: 77 }] }),
+      true
+    )
+    assert.equal(
+      v4Action.enabled({ nodes: [{ type: 'file', basename: 'readme.pdf', mime: 'application/pdf', fileid: 78 }] }),
+      false
+    )
+    assert.equal(
+      v4Action.enabled({ nodes: [{ type: 'folder', basename: 'dir.dxf', fileid: 79 }] }),
+      false
+    )
+    assert.equal(
+      v4Action.enabled({
+        nodes: [
+          { type: 'file', basename: 'a.dxf', fileid: 80 },
+          { type: 'file', basename: 'b.dxf', fileid: 81 },
+        ],
+      }),
+      false
+    )
+    const v4ExecRes = await v4Action.exec({
+      nodes: [{ type: 'file', basename: 'plan.dxf', fileid: 77 }],
+    })
+    assert.equal(v4ExecRes, null)
+    assert(
+      fakeWin.location.href.includes('/apps/opencadstudio/edit/77'),
+      `Expected v4 exec redirect to edit/77, got: ${fakeWin.location.href}`
+    )
+    assert.equal(v4.registry, undefined, 'Early load must leave v4_0.registry undefined')
+    assert(
+      v4.newFileMenu.getEntries({ permissions: 4 }).some((e) => e.id === 'opencadstudio-new-dxf'),
+      'Expected opencadstudio-new-dxf in v4_0.newFileMenu for CREATE permission'
+    )
+    assert.equal(
+      v4.newFileMenu.getEntries({ permissions: 1 }).some((e) => e.id === 'opencadstudio-new-dxf'),
+      false,
+      'Expected opencadstudio-new-dxf excluded from v4_0.newFileMenu without CREATE permission'
+    )
+
+    // Simulate files-init.js takeover (v4_0.newFileMenu ??= ...; window._nc_newfilemenu = new Proxy(...))
+    fakeWin._nc_newfilemenu = new Proxy(v4.newFileMenu, {
+      get: (e, s) => e[s],
+      set: (e, s, t) => ((e[s] = t), true),
+    })
+    fakeWin._nc_newfilemenu.registerEntry({
+      id: 'other-v4-entry',
+      displayName: 'V4 Entry',
+      iconSvgInline: '<svg></svg>',
+      handler: () => {},
+    })
+    fakeWin._nc_newfilemenu.registerEntry({
+      id: 'other-v3-entry',
+      displayName: 'Legacy iconClass Entry',
+      iconClass: 'icon-add',
+      handler: () => {},
+    })
+    const postInitIds = fakeWin._nc_newfilemenu.getEntries({ permissions: 4 }).map((e) => e.id)
+    assert(postInitIds.includes('opencadstudio-new-dxf'))
+    assert(postInitIds.includes('other-v4-entry'))
+    assert(postInitIds.includes('other-v3-entry'))
+  }
+
+  // Scenario 2: v4.0 late load (existing registry + NewMenu + Proxy on _nc_newfilemenu) + idempotency
+  {
+    const existingMenu = makeStrictNewMenu()
+    existingMenu.registerEntry({
+      id: 'new-folder',
+      displayName: 'New folder',
+      iconSvgInline: '<svg></svg>',
+      handler: () => {},
+    })
+    const dispatched = []
+    const mockRegistry = {
+      dispatchTypedEvent(type, ev) {
+        dispatched.push({ type, ev })
+      },
+    }
+    const existingActions = new Map([['download', { id: 'download' }]])
+    const { fakeWin, ctx } = createFilesActionContext({
+      _nc_files_scope: {
+        v4_0: {
+          fileActions: existingActions,
+          registry: mockRegistry,
+          newFileMenu: existingMenu,
+        },
+      },
+      _nc_newfilemenu: new Proxy(existingMenu, {
+        get: (e, s) => e[s],
+        set: (e, s, t) => ((e[s] = t), true),
+      }),
+    })
+
+    vm.runInContext(filesActionCode, ctx, { filename: 'js/files-action.js' })
+    // Re-running must remain idempotent and never trigger Duplicate entry
+    vm.runInContext(filesActionCode, ctx, { filename: 'js/files-action.js' })
+
+    assert(fakeWin._nc_files_scope.v4_0.fileActions.has('download'))
+    assert(fakeWin._nc_files_scope.v4_0.fileActions.has('opencadstudio-open'))
+    assert.equal(dispatched.length, 1, `Expected 1 register:action event, got ${dispatched.length}`)
+    assert.equal(dispatched[0].type, 'register:action')
+    assert.equal(dispatched[0].ev.type, 'register:action')
+    assert.equal(dispatched[0].ev.detail.id, 'opencadstudio-open')
+
+    const existingMenuIds = existingMenu.getEntries({ permissions: 4 }).map((e) => e.id)
+    const proxyMenuIds = fakeWin._nc_newfilemenu.getEntries({ permissions: 4 }).map((e) => e.id)
+    assert(existingMenuIds.includes('new-folder'))
+    assert.equal(
+      existingMenuIds.filter((id) => id === 'opencadstudio-new-dxf').length,
+      1,
+      'Expected exactly 1 opencadstudio-new-dxf entry in existingMenu'
+    )
+    assert.deepEqual(proxyMenuIds, existingMenuIds)
+  }
+
+  // Scenario 3: v4.0 late load dispatchEvent fallback
+  {
+    const fallbackEvents = []
+    const { ctx } = createFilesActionContext({
+      _nc_files_scope: {
+        v4_0: {
+          fileActions: new Map(),
+          registry: {
+            dispatchEvent(ev) {
+              fallbackEvents.push(ev)
+            },
+          },
+        },
+      },
+    })
+    vm.runInContext(filesActionCode, ctx, { filename: 'js/files-action.js' })
+    assert.equal(fallbackEvents.length, 1)
+    assert.equal(fallbackEvents[0].type, 'register:action')
+    assert.equal(fallbackEvents[0].detail.id, 'opencadstudio-open')
+  }
+
+  pass('Test B0: js/files-action.js dual v3 + v4.0 (early & late load) registration verified')
+}
+
 async function runTestBNewDxfAndWasmWorker(adminClient, adminToken) {
   const testNewDir = '/CAD/_verify_host_new'
   const testNewDavDir = `/remote.php/dav/files/${encodeURIComponent(NC_USER)}/CAD/_verify_host_new`
@@ -1102,6 +1427,7 @@ async function main() {
   await runTestAFrameBootWorkerUrl()
 
   const adminInitSsr = await adminClient.getEditorSsr(dxfId)
+  await runTestB0FilesActionRegistration(adminInitSsr.requestToken)
   await runTestBNewDxfAndWasmWorker(adminClient, adminInitSsr.requestToken)
 
   let tab1 = null

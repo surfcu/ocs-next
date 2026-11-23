@@ -115,7 +115,7 @@ Dogfood on real drawings for several weeks and contribute back upstream. Decides
 Packaging, licensing polish, and store release once Phase 3 earns confidence.
 
 - [x] Verify license notices: outer Nextcloud app (`AGPL-3.0-or-later` in `info.xml`) + bundled Open CAD Studio WASM assets (`GPL-3.0` [LICENSE](../LICENSE) + [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md), compatible via GPLv3/AGPLv3 §13)
-- [x] Declare `<nextcloud min-version="31" max-version="35" />` *(declared in `appinfo/info.xml` and parameterized in `scripts/dev-nextcloud.sh`; Nextcloud 31 verified in Docker, upper-bound NC 35 smoke test pending)*
+- [x] Declare `<nextcloud min-version="31" max-version="35" />` *(declared in `appinfo/info.xml` and parameterized in `scripts/dev-nextcloud.sh`; both Nextcloud `31.0.14.1` and `35.0.3.2` — `@nextcloud/files` v3 and v4.0 — passed `./scripts/verify-phase2.sh` in Docker)*
 - [x] Package prebuilt `public/wasm/` assets in the release tarball so Nextcloud admins need no Rust toolchain *(`Makefile` + `scripts/package-release.sh` producing allowlisted `dist/opencadstudio-0.2.0.tar.gz` + `.sha256`)*
 - [ ] Display a clear beta/backup recommendation banner matching upstream guidance
 - [ ] Add view-only support for public Nextcloud share links
