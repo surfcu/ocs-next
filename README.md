@@ -85,12 +85,16 @@ Then open `http://localhost:8080/host.html`, pick a local `.dxf` or `.dwg`, push
    npm install
    npm run build
    ```
-3. Package a clean release archive (`dist/opencadstudio-<version>.tar.gz`, excluding `vendor/`, `node_modules/`, `scripts/`, `spike/`, and `tests/`) and extract it into Nextcloud's `custom_apps/` directory:
+3. Package clean release archives (excluding `vendor/`, `node_modules/`, `scripts/`, `spike/`, and `tests/`) and extract the chosen variant into Nextcloud's `custom_apps/` directory:
    ```bash
    make dist
+   # Full release (all 14 Noto script fonts including CJK/Arabic/Cyrillic/etc.):
    tar -xzf dist/opencadstudio-0.2.0.tar.gz -C /path/to/nextcloud/custom_apps/
+   # Or slim release (Latin + Greek fonts only, smaller archive for Western/Turkish/Greek deployments):
+   # tar -xzf dist/opencadstudio-0.2.0-slim.tar.gz -C /path/to/nextcloud/custom_apps/
    php occ app:enable opencadstudio
    ```
+   Both variants ship the same `opt-level = "s"` + `lto = "thin"` WASM engine and extract cleanly to `custom_apps/opencadstudio/`. You can also build a single variant with `make dist-full` or `make dist-slim`.
    *(Mounting or symlinking the raw git working tree directly into `custom_apps/opencadstudio` is intended **only** for local development containers via `./scripts/dev-nextcloud.sh`, never production servers.)*
 4. If `.dwg`/`.dxf` MIME types are unmapped in Nextcloud (missing from `mimetypemapping.dist.json`), merge [`config/mimetypemapping.sample.json`](config/mimetypemapping.sample.json) into Nextcloud's `config/mimetypemapping.json` and refresh MIME mappings:
    ```bash

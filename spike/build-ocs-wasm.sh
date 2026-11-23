@@ -15,30 +15,48 @@ OCS_REPO="${OCS_REPO:-https://github.com/HakanSeven12/OpenCADStudio.git}"
 OCS_REF="${OCS_REF:-v2026.46}"
 OCS_FORCE_FETCH="${OCS_FORCE_FETCH:-0}"
 OCS_FORCE_BUILD="${OCS_FORCE_BUILD:-0}"
-OCS_ROOT_OPT_LEVEL="${OCS_ROOT_OPT_LEVEL:-s}"
+OCS_OPT_LEVEL="${OCS_OPT_LEVEL:-${OCS_ROOT_OPT_LEVEL:-s}}"
+OCS_LTO="${OCS_LTO:-thin}"
+OCS_KEEP_FONTS="${OCS_KEEP_FONTS:-all}"
 
 INSTALL_APP=0
 for arg in "$@"; do
     case "$arg" in
         --install-app) INSTALL_APP=1 ;;
         --force-build) OCS_FORCE_BUILD=1 ;;
-        --root-opt-level=*)
-            OCS_ROOT_OPT_LEVEL="${arg#*=}"
-            if [[ "${OCS_ROOT_OPT_LEVEL}" != "s" && "${OCS_ROOT_OPT_LEVEL}" != "3" ]]; then
-                echo "Error: --root-opt-level must be 's' or '3' (got '${OCS_ROOT_OPT_LEVEL}')." >&2
-                exit 1
-            fi
+        --opt-level=*|--root-opt-level=*)
+            OCS_OPT_LEVEL="${arg#*=}"
+            ;;
+        --lto=*)
+            OCS_LTO="${arg#*=}"
+            ;;
+        --keep-fonts=*)
+            OCS_KEEP_FONTS="${arg#*=}"
             ;;
         *)
             echo "Unknown option: $arg" >&2
-            echo "Usage: $0 [--install-app] [--force-build] [--root-opt-level=s|3]" >&2
+            echo "Usage: $0 [--install-app] [--force-build] [--opt-level=s|z|3] [--lto=thin|fat|off] [--keep-fonts=all|latin,greek]" >&2
             exit 1
             ;;
     esac
 done
 
+if [[ "${OCS_OPT_LEVEL}" != "s" && "${OCS_OPT_LEVEL}" != "z" && "${OCS_OPT_LEVEL}" != "3" ]]; then
+    echo "Error: --opt-level must be 's', 'z', or '3' (got '${OCS_OPT_LEVEL}')." >&2
+    exit 1
+fi
+if [[ "${OCS_LTO}" != "thin" && "${OCS_LTO}" != "fat" && "${OCS_LTO}" != "off" ]]; then
+    echo "Error: --lto must be 'thin', 'fat', or 'off' (got '${OCS_LTO}')." >&2
+    exit 1
+fi
+if [[ -z "${OCS_KEEP_FONTS}" ]]; then
+    echo "Error: --keep-fonts must not be empty (use 'all' or comma-separated stems like 'latin,greek')." >&2
+    exit 1
+fi
+
 TRUNK_OUT="${VENDOR_DIR}/dist/app"
 REUSE_EXISTING=0
+EXPECTED_PROFILE="opt_level=${OCS_OPT_LEVEL} lto=${OCS_LTO}"
 
 shopt -s nullglob
 patches=("${PATCH_DIR}"/*.patch)
@@ -46,10 +64,12 @@ main_wasms=("${TRUNK_OUT}"/OpenCADStudio-*_bg.wasm)
 if [[ "${OCS_FORCE_BUILD}" != "1" ]] \
     && [[ -d "${VENDOR_DIR}/.git" ]] \
     && [[ -f "${TRUNK_OUT}/worker_pkg/ocs_web_worker_bg.wasm" ]] \
+    && [[ -f "${TRUNK_OUT}/.ocs-build-profile" ]] \
     && (( ${#main_wasms[@]} > 0 )); then
+    ACTUAL_PROFILE="$(tr '\n' ' ' < "${TRUNK_OUT}/.ocs-build-profile" | sed 's/ $//')"
     HEAD_COMMIT="$(git -C "${VENDOR_DIR}" rev-parse --verify HEAD 2>/dev/null || true)"
     TARGET_COMMIT="$(git -C "${VENDOR_DIR}" rev-parse --verify "${OCS_REF}^{commit}" 2>/dev/null || true)"
-    if [[ -n "${HEAD_COMMIT}" && "${HEAD_COMMIT}" == "${TARGET_COMMIT}" ]]; then
+    if [[ -n "${HEAD_COMMIT}" && "${HEAD_COMMIT}" == "${TARGET_COMMIT}" && "${ACTUAL_PROFILE}" == "${EXPECTED_PROFILE}" ]]; then
         PATCHES_APPLIED=1
         for p in "${patches[@]}"; do
             if ! git -C "${VENDOR_DIR}" apply --check --reverse "$p" >/dev/null 2>&1; then
@@ -59,7 +79,7 @@ if [[ "${OCS_FORCE_BUILD}" != "1" ]] \
         done
         if (( PATCHES_APPLIED == 1 )); then
             REUSE_EXISTING=1
-            echo "Reusing existing up-to-date WASM build in ${TRUNK_OUT} (pass --force-build to recompile)."
+            echo "Reusing existing up-to-date WASM build in ${TRUNK_OUT} (${EXPECTED_PROFILE}; pass --force-build to recompile)."
         fi
     fi
 fi
@@ -124,11 +144,18 @@ if (( REUSE_EXISTING == 0 )); then
         LOW_MEM_BUILD=1
     fi
 
-    echo "Applying deterministic root crate profile: opt-level = \"${OCS_ROOT_OPT_LEVEL}\" (all CAD/rendering crates remain opt-level = 3)."
-    printf '\n[profile.release.package.OpenCADStudio]\nopt-level = "%s"\n' "${OCS_ROOT_OPT_LEVEL}" >> "${VENDOR_DIR}/.cargo/config.toml"
+    LTO_TOML="\"${OCS_LTO}\""
+    if [[ "${OCS_LTO}" == "off" ]]; then
+        LTO_TOML="false"
+    fi
+    echo "Applying deterministic release profile: opt-level = \"${OCS_OPT_LEVEL}\", lto = ${LTO_TOML} (workspace + all dependencies)."
+    printf '\n[profile.release]\nopt-level = "%s"\nlto = %s\n' "${OCS_OPT_LEVEL}" "${LTO_TOML}" >> "${VENDOR_DIR}/.cargo/config.toml"
 
     if (( LOW_MEM_BUILD == 1 )); then
         echo "Note: Host RAM < 16 GiB detected; setting CARGO_BUILD_JOBS=1 to avoid rustc OOM."
+        if [[ "${OCS_LTO}" != "off" ]]; then
+            echo "Warning: lto = \"${OCS_LTO}\" on < 16 GiB RAM host may OOM during linking (consider --lto=off or building on a >= 16 GiB host)." >&2
+        fi
     fi
 
     if [[ -d "${HOME}/.cache/trunk/wasm-opt-version_131/bin" ]]; then
@@ -200,6 +227,8 @@ PY
         SW_HASH="$(find "${TRUNK_OUT}" -type f ! -name sw.js -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -c 1-12)"
         sed -i "s/^const CACHE_VERSION = \"[^\"]*\";/const CACHE_VERSION = \"${SW_HASH}\";/" "${TRUNK_OUT}/sw.js"
     fi
+
+    printf 'opt_level=%s\nlto=%s\n' "${OCS_OPT_LEVEL}" "${OCS_LTO}" > "${TRUNK_OUT}/.ocs-build-profile"
 fi
 
 WORKER_VERSION="$(python3 - "${TRUNK_OUT}" <<'PY'
@@ -227,7 +256,7 @@ PY
 rm -rf "${SPIKE_DIST}"
 mkdir -p "${SPIKE_DIST}"
 cp -a "${TRUNK_OUT}/." "${SPIKE_DIST}/"
-rm -f "${SPIKE_DIST}/.trunk-lock"
+rm -f "${SPIKE_DIST}/.trunk-lock" "${SPIKE_DIST}/.ocs-build-profile"
 python3 - "${SPIKE_DIST}/ocs-parse-worker.js" "${WORKER_VERSION}" <<'PY'
 import pathlib
 import re
@@ -264,7 +293,7 @@ if (( INSTALL_APP == 1 )); then
     cp -a "${TRUNK_OUT}/." "${APP_WASM_DIR}/"
 
     OCS_COMMIT="$(git -C "${VENDOR_DIR}" rev-parse HEAD 2>/dev/null || echo unknown)"
-    python3 - "${TRUNK_OUT}" "${APP_WASM_DIR}" "${OCS_REF}" "${OCS_COMMIT}" "${WORKER_VERSION}" <<'PY'
+    python3 - "${TRUNK_OUT}" "${APP_WASM_DIR}" "${OCS_REF}" "${OCS_COMMIT}" "${WORKER_VERSION}" "${OCS_OPT_LEVEL}" "${OCS_LTO}" "${OCS_KEEP_FONTS}" <<'PY'
 import json
 import pathlib
 import re
@@ -275,6 +304,9 @@ app_wasm = pathlib.Path(sys.argv[2])
 ocs_ref = sys.argv[3]
 ocs_commit = sys.argv[4]
 worker_version = sys.argv[5]
+opt_level = sys.argv[6]
+lto = sys.argv[7]
+keep_fonts = sys.argv[8]
 
 index_html = (trunk_out / "index.html").read_text(encoding="utf-8")
 js_match = re.search(r"from\s+['\"]\.\/(OpenCADStudio-[0-9a-f]+\.js)['\"]", index_html)
@@ -304,6 +336,9 @@ manifest = {
     "workerVersion": worker_version,
     "ocsRef": ocs_ref,
     "ocsCommit": ocs_commit,
+    "optLevel": opt_level,
+    "lto": lto,
+    "keepFonts": keep_fonts,
 }
 (app_wasm / "asset-manifest.json").write_text(
     json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
@@ -313,11 +348,42 @@ PY
 
     rm -f \
         "${APP_WASM_DIR}/.trunk-lock" \
+        "${APP_WASM_DIR}/.ocs-build-profile" \
         "${APP_WASM_DIR}/index.html" \
         "${APP_WASM_DIR}/ocs-control.js" \
         "${APP_WASM_DIR}/sw.js" \
         "${APP_WASM_DIR}/app.webmanifest" \
         "${APP_WASM_DIR}/fonts/generate.sh"
+
+    if [[ "${OCS_KEEP_FONTS}" != "all" && -d "${APP_WASM_DIR}/fonts" ]]; then
+        python3 - "${APP_WASM_DIR}/fonts" "${OCS_KEEP_FONTS}" <<'PY'
+import pathlib
+import sys
+
+fonts_dir = pathlib.Path(sys.argv[1])
+raw_keep = sys.argv[2]
+stems = [s.strip() for s in raw_keep.split(",") if s.strip()]
+if not stems:
+    sys.exit(f"Invalid --keep-fonts value: {raw_keep!r}")
+
+keep_files = {f"{stem}.ttf" for stem in stems}
+for name in sorted(keep_files):
+    target = fonts_dir / name
+    if not target.is_file():
+        sys.exit(f"Requested font not found in {fonts_dir}: {name}")
+
+removed = 0
+kept = 0
+for font_file in sorted(fonts_dir.glob("*.ttf")):
+    if font_file.name in keep_files:
+        kept += 1
+    else:
+        font_file.unlink()
+        removed += 1
+
+print(f"Pruned web fonts in {fonts_dir}: kept {kept} ({', '.join(sorted(keep_files))}), removed {removed}")
+PY
+    fi
 
     chmod -R u=rwX,go=rX "${APP_WASM_DIR}"
     echo "Installed web bundle into Nextcloud app asset folder: ${APP_WASM_DIR}"

@@ -557,7 +557,7 @@ pass "large_file_warn_bytes SSR config (string & integer) toggles warning gate a
 
 echo "=== 8. Checking allowlisted release tarball packaging (scripts/package-release.sh) ==="
 "${ROOT_DIR}/scripts/package-release.sh" >/dev/null
-(cd "${ROOT_DIR}/dist" && sha256sum -c opencadstudio-0.2.0.tar.gz.sha256 >/dev/null)
-pass "Release tarball dist/opencadstudio-0.2.0.tar.gz packaged and verified"
+(cd "${ROOT_DIR}/dist" && sha256sum -c opencadstudio-0.2.0.tar.gz.sha256 >/dev/null && sha256sum -c opencadstudio-0.2.0-slim.tar.gz.sha256 >/dev/null)
+pass "Release tarballs dist/opencadstudio-0.2.0.tar.gz (full) and dist/opencadstudio-0.2.0-slim.tar.gz (slim) packaged and verified"
 
 echo "ALL PHASE 2 CLI CHECKS PASSED"

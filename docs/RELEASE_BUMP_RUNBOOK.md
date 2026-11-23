@@ -52,7 +52,7 @@ Repeatable checklist for upgrading the bundled `HakanSeven12/OpenCADStudio` WASM
    ```bash
    OCS_REF="${OCS_REF:-<NEW_TAG>}"
    ```
-2. Reset `vendor/OpenCADStudio` to clean upstream state so `--force-build` clones/checks out and re-applies patches cleanly, then build and install into `public/wasm/`:
+2. Reset `vendor/OpenCADStudio` to clean upstream state so `--force-build` clones/checks out and re-applies patches cleanly, then build and install into `public/wasm/` (`spike/build-ocs-wasm.sh` defaults to `--opt-level=s --lto=thin --keep-fonts=all`):
    ```bash
    git -C vendor/OpenCADStudio reset --hard
    git -C vendor/OpenCADStudio clean -fd
@@ -69,7 +69,7 @@ Repeatable checklist for upgrading the bundled `HakanSeven12/OpenCADStudio` WASM
    ```
 4. When preparing a release commit/tarball:
    - Bump `<version>` in `appinfo/info.xml`, `version` in `package.json`, and the pinned `OCS_REF` commit in `THIRD_PARTY_NOTICES.md`.
-   - Build and self-verify the allowlisted release tarball (`dist/opencadstudio-<version>.tar.gz` + `.sha256`):
+   - Build and self-verify both allowlisted release tarballs (`dist/opencadstudio-<version>.tar.gz` full + `dist/opencadstudio-<version>-slim.tar.gz` Latin + Greek, each with `.sha256`; single variants available via `make dist-full` / `make dist-slim`):
      ```bash
      make dist
      ```
