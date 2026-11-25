@@ -69,6 +69,7 @@ function initAdminSettings() {
     fontState: initial.fontState || { bundled: [], packs: [], summary: {} },
     busyPackId: null,
   }
+  let warnInputDirty = false
 
   function renderSummary() {
     if (!summaryEl) return
@@ -278,6 +279,14 @@ function initAdminSettings() {
     }
   }
 
+  if (warnInputEl) {
+    const markWarnDirty = () => {
+      warnInputDirty = true
+    }
+    warnInputEl.addEventListener('input', markWarnDirty)
+    warnInputEl.addEventListener('change', markWarnDirty)
+  }
+
   if (formEl) {
     formEl.addEventListener('submit', async (event) => {
       event.preventDefault()
@@ -285,14 +294,19 @@ function initAdminSettings() {
       if (saveBtnEl) saveBtnEl.disabled = true
       setBanner(configStatusEl, 'Saving settings…', 'info')
       try {
-        const res = await axios.post(routes.saveConfigUrl, {
-          largeFileWarnMib: warnInputEl ? String(warnInputEl.value).trim() : '20',
+        const payload = {
           fontSourceBaseUrl: baseUrlInputEl ? String(baseUrlInputEl.value).trim() : '',
-        })
+        }
+        if (warnInputDirty || !state.config?.largeFileWarnSubMib) {
+          payload.largeFileWarnMib = warnInputEl ? String(warnInputEl.value).trim() : '20'
+        }
+        const res = await axios.post(routes.saveConfigUrl, payload)
         if (res?.data?.ok) {
+          warnInputDirty = false
           state.config = {
             largeFileWarnBytes: res.data.largeFileWarnBytes,
             largeFileWarnMib: res.data.largeFileWarnMib,
+            largeFileWarnSubMib: Boolean(res.data.largeFileWarnSubMib),
             fontSourceBaseUrl: res.data.fontSourceBaseUrl,
             defaultBaseUrl: res.data.defaultBaseUrl,
           }
@@ -318,6 +332,9 @@ function initAdminSettings() {
   renderSummary()
   renderConfig()
   renderPackTable()
+  if (state.fontState?.catalogError) {
+    setBanner(fontsStatusEl, state.fontState.catalogError, 'error')
+  }
 }
 
 if (document.readyState === 'loading') {

@@ -102,13 +102,23 @@ curl -sS -D "${TMP_DIR}/frame.hdr" -b "${ADMIN_JAR}" "${BASE_URL}/index.php/apps
 FRAME_HDR="$(tr -d '\r' < "${TMP_DIR}/frame.hdr")"
 grep -qi '^HTTP/.* 200' <<< "${FRAME_HDR}" || fail "Authenticated /frame did not return 200"
 grep -qi "^Content-Security-Policy:.*'wasm-unsafe-eval'" <<< "${FRAME_HDR}" || fail "/frame CSP missing 'wasm-unsafe-eval'"
+grep -qi "^Content-Security-Policy:.*default-src 'none'" <<< "${FRAME_HDR}" || fail "/frame CSP missing default-src 'none'"
+grep -qi "^Content-Security-Policy:.*frame-ancestors 'self'" <<< "${FRAME_HDR}" || fail "/frame CSP missing frame-ancestors 'self'"
+grep -qi "^Content-Security-Policy:.*form-action 'none'" <<< "${FRAME_HDR}" || fail "/frame CSP missing form-action 'none'"
 if grep -qi "'unsafe-eval'" <<< "${FRAME_HDR}"; then
     fail "/frame CSP must not include 'unsafe-eval'"
 fi
 if grep -q 'ocs-control\.js' "${TMP_DIR}/frame.html"; then
     fail "/frame HTML unexpectedly references ocs-control.js"
 fi
-pass "/frame returns 200 with scoped 'wasm-unsafe-eval' and no ocs-control.js"
+pass "/frame returns 200 with scoped 'wasm-unsafe-eval', default-src 'none', frame-ancestors 'self', form-action 'none'"
+
+META_OK_CODE="$(curl -sS -b "${ADMIN_JAR}" -o "${TMP_DIR}/meta_locale.json" -w '%{http_code}' "${BASE_URL}/index.php/apps/opencadstudio/meta/locale-labels.json")"
+[[ "${META_OK_CODE}" == "200" ]] || fail "/meta/locale-labels.json returned ${META_OK_CODE}"
+python3 -c "import json,sys; d=json.load(open(sys.argv[1])); assert isinstance(d, dict) and 'en-US' in d" "${TMP_DIR}/meta_locale.json" || fail "Invalid /meta/locale-labels.json payload"
+META_BAD_CODE="$(curl -sS -b "${ADMIN_JAR}" -o /dev/null -w '%{http_code}' "${BASE_URL}/index.php/apps/opencadstudio/meta/not-allowed.json")"
+[[ "${META_BAD_CODE}" == "404" ]] || fail "Expected 404 for /meta/not-allowed.json, got ${META_BAD_CODE}"
+pass "/meta allowlist serves valid JSON (200) and rejects unknown files (404)"
 
 curl -sSI -b "${ADMIN_JAR}" "${BASE_URL}/index.php/apps/files/" -o "${TMP_DIR}/files.hdr"
 FILES_HDR="$(tr -d '\r' < "${TMP_DIR}/files.hdr")"

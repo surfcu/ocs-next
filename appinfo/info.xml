@@ -26,4 +26,7 @@
             <step>OCA\OpenCadStudio\Migration\RegisterMimeTypes</step>
         </post-migration>
     </repair-steps>
+    <background-jobs>
+        <job>OCA\OpenCadStudio\BackgroundJob\PurgeExpiredLocksJob</job>
+    </background-jobs>
 </info>

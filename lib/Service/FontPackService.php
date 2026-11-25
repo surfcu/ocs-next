@@ -104,6 +104,15 @@ class FontPackService {
     ) {
     }
 
+    public function getCatalogVersion(): string {
+        $catalogPath = __DIR__ . '/../../public/wasm/font-catalog.json';
+        if (!is_file($catalogPath)) {
+            return '';
+        }
+        $hash = @hash_file('sha256', $catalogPath);
+        return is_string($hash) ? substr($hash, 0, 12) : '';
+    }
+
     /**
      * @return array<string, mixed>
      */
@@ -192,7 +201,10 @@ class FontPackService {
         $bundledPath = __DIR__ . '/../../public/wasm/fonts/' . $fileName;
         if (is_file($bundledPath)) {
             $bundledSize = @filesize($bundledPath);
-            if (is_int($bundledSize) && $bundledSize > 0) {
+            $bundledSha = $bundledSize === $entry['size']
+                ? strtolower((string)@hash_file('sha256', $bundledPath))
+                : '';
+            if ($bundledSize === $entry['size'] && hash_equals($entry['sha256'], $bundledSha)) {
                 return [
                     'source' => 'bundled',
                     'path' => $bundledPath,
@@ -200,6 +212,12 @@ class FontPackService {
                     'sha256' => $entry['sha256'],
                 ];
             }
+            $this->logger->warning('Ignoring corrupted or size-mismatched bundled font file', [
+                'app' => Application::APP_ID,
+                'file' => $fileName,
+                'expectedSize' => $entry['size'],
+                'actualSize' => is_int($bundledSize) ? $bundledSize : null,
+            ]);
         }
 
         $folder = $this->getFontsFolderIfExists();
@@ -275,7 +293,46 @@ class FontPackService {
             throw new \InvalidArgumentException('Font source base URL must use HTTPS.');
         }
 
+        $host = strtolower(trim((string)$parts['host'], '[]'));
+        if ($this->isBlockedMetadataOrUnspecifiedIp($host)) {
+            throw new \InvalidArgumentException(
+                'Font source base URL must not target link-local or unspecified IP addresses.'
+            );
+        }
+
         return rtrim($trimmed, '/') . '/';
+    }
+
+    private function isBlockedMetadataOrUnspecifiedIp(string $host): bool {
+        $zonePos = strpos($host, '%');
+        if ($zonePos !== false) {
+            $host = substr($host, 0, $zonePos);
+        }
+        $bin = @inet_pton($host);
+        if ($bin === false) {
+            return false;
+        }
+        if (strlen($bin) === 16) {
+            if ($bin === str_repeat("\x00", 16)) {
+                return true;
+            }
+            // fe80::/10 link-local (including Azure/AWS/GCP IPv6 metadata / link-local)
+            if (ord($bin[0]) === 0xFE && (ord($bin[1]) & 0xC0) === 0x80) {
+                return true;
+            }
+            // IPv4-mapped (::ffff:a.b.c.d) or IPv4-compatible (::a.b.c.d)
+            if (substr($bin, 0, 10) === str_repeat("\x00", 10) && (substr($bin, 10, 2) === "\xff\xff" || substr($bin, 10, 2) === "\x00\x00")) {
+                $bin = substr($bin, 12, 4);
+            } else {
+                return false;
+            }
+        }
+        if (strlen($bin) === 4) {
+            $b0 = ord($bin[0]);
+            $b1 = ord($bin[1]);
+            return $b0 === 0 || ($b0 === 169 && $b1 === 254);
+        }
+        return false;
     }
 
     /**
@@ -289,11 +346,12 @@ class FontPackService {
         $bundled = [];
         foreach ($fonts as $stem => $entry) {
             $bundledPath = __DIR__ . '/../../public/wasm/fonts/' . $entry['file'];
-            if (is_file($bundledPath)) {
+            $expectedSize = (int)($entry['size']);
+            if (is_file($bundledPath) && @filesize($bundledPath) === $expectedSize) {
                 $bundled[] = [
                     'stem' => $stem,
                     'file' => $entry['file'],
-                    'size' => (int)($entry['size']),
+                    'size' => $expectedSize,
                     'sha256' => (string)($entry['sha256']),
                 ];
             }
@@ -321,7 +379,8 @@ class FontPackService {
 
                 $fileName = (string)$entry['file'];
                 $expectedSize = (int)$entry['size'];
-                $isBundled = is_file(__DIR__ . '/../../public/wasm/fonts/' . $fileName);
+                $bundledPath = __DIR__ . '/../../public/wasm/fonts/' . $fileName;
+                $isBundled = is_file($bundledPath) && @filesize($bundledPath) === $expectedSize;
                 $inAppData = false;
 
                 if (!$isBundled) {
@@ -413,8 +472,6 @@ class FontPackService {
             );
         }
 
-        $allowLocal = $this->systemConfig->getSystemValueBool('allow_local_remote_servers', false);
-        $allowedProtocols = $allowLocal ? ['https', 'http'] : ['https'];
         $client = $this->clientService->newClient();
 
         /** @var list<array{fileName: string, tmpPath: string, size: int, sha256: string}> $verifiedFiles */
@@ -448,19 +505,76 @@ class FontPackService {
                 }
                 $tempPaths[] = $tmpPath;
 
+                $abortCode = null;
+                $abortMessage = null;
+                $abortStatus = Http::STATUS_UNPROCESSABLE_ENTITY;
+
                 try {
                     $response = $client->get($url, [
                         'sink' => $tmpPath,
                         'timeout' => 90,
                         'connect_timeout' => 15,
-                        'verify' => true,
-                        'allow_redirects' => [
-                            'max' => 5,
-                            'strict' => true,
-                            'protocols' => $allowedProtocols,
-                        ],
+                        'allow_redirects' => false,
+                        'on_headers' => static function ($headerResponse) use (
+                            $fileName,
+                            $expectedSize,
+                            &$abortCode,
+                            &$abortMessage,
+                            &$abortStatus
+                        ): void {
+                            $code = $headerResponse->getStatusCode();
+                            if ($code !== Http::STATUS_OK) {
+                                $abortCode = 'download_failed';
+                                $abortStatus = Http::STATUS_BAD_GATEWAY;
+                                $abortMessage = "Font server returned HTTP {$code} for {$fileName}.";
+                                throw new \RuntimeException($abortMessage);
+                            }
+                            $rawLength = trim($headerResponse->getHeaderLine('Content-Length'));
+                            if ($rawLength !== '' && ctype_digit($rawLength)) {
+                                $contentLength = (int)$rawLength;
+                                if ($contentLength !== $expectedSize) {
+                                    $abortCode = 'size_mismatch';
+                                    $abortStatus = Http::STATUS_UNPROCESSABLE_ENTITY;
+                                    $abortMessage = sprintf(
+                                        'Byte size verification failed for %s (expected %d, got %d).',
+                                        $fileName,
+                                        $expectedSize,
+                                        $contentLength
+                                    );
+                                    throw new \RuntimeException($abortMessage);
+                                }
+                            }
+                        },
+                        'progress' => static function ($downloadTotal, $downloadedBytes) use (
+                            $fileName,
+                            $expectedSize,
+                            &$abortCode,
+                            &$abortMessage,
+                            &$abortStatus
+                        ): void {
+                            $total = (int)$downloadTotal;
+                            $downloaded = (int)$downloadedBytes;
+                            if (($total > 0 && $total > $expectedSize) || $downloaded > $expectedSize) {
+                                $abortCode = 'size_mismatch';
+                                $abortStatus = Http::STATUS_UNPROCESSABLE_ENTITY;
+                                $abortMessage = sprintf(
+                                    'Download exceeded expected size for %s (expected %d bytes).',
+                                    $fileName,
+                                    $expectedSize
+                                );
+                                throw new \RuntimeException($abortMessage);
+                            }
+                        },
                     ]);
                 } catch (\Throwable $e) {
+                    if ($abortCode !== null) {
+                        throw new FontPackException(
+                            (string)$abortMessage,
+                            $abortCode,
+                            $abortStatus,
+                            $e
+                        );
+                    }
                     throw new FontPackException(
                         "Failed to download {$fileName}: {$e->getMessage()}",
                         'download_failed',

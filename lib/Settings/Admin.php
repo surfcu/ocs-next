@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace OCA\OpenCadStudio\Settings;
 
 use OCA\OpenCadStudio\AppInfo\Application;
+use OCA\OpenCadStudio\Service\FontPackException;
 use OCA\OpenCadStudio\Service\FontPackService;
 use OCP\AppFramework\Http\TemplateResponse;
 use OCP\IAppConfig;
@@ -56,7 +57,26 @@ class Admin implements ISettings {
             $warnBytes = self::DEFAULT_LARGE_FILE_WARN_BYTES;
         }
 
-        $fontPacksState = $this->fontPackService->listPacks();
+        try {
+            $fontPacksState = $this->fontPackService->listPacks();
+        } catch (FontPackException $e) {
+            $fontPacksState = [
+                'bundled' => [],
+                'packs' => [],
+                'summary' => [
+                    'installedPackCount' => 0,
+                    'totalPackCount' => count(FontPackService::PACK_DEFINITIONS),
+                    'appdataBytes' => 0,
+                ],
+                'defaultBaseUrl' => '',
+                'customBaseUrl' => $this->fontPackService->getCustomBaseUrl(),
+                'ocsRef' => '',
+                'ocsCommit' => '',
+                'catalogError' => $e->getMessage(),
+            ];
+        }
+        $subMib = ($warnBytes > 0 && $warnBytes < 1048576);
+        $displayMib = $subMib ? 1 : (int)round($warnBytes / 1048576);
         $initialData = [
             'engine' => [
                 'ocsRef' => (string)($manifest['ocsRef'] ?? $fontPacksState['ocsRef'] ?? ''),
@@ -67,7 +87,8 @@ class Admin implements ISettings {
             ],
             'config' => [
                 'largeFileWarnBytes' => $warnBytes,
-                'largeFileWarnMib' => (int)round($warnBytes / 1048576),
+                'largeFileWarnMib' => $displayMib,
+                'largeFileWarnSubMib' => $subMib,
                 'fontSourceBaseUrl' => (string)$fontPacksState['customBaseUrl'],
                 'defaultBaseUrl' => (string)$fontPacksState['defaultBaseUrl'],
             ],

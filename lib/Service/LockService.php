@@ -18,11 +18,11 @@ class LockService {
     ) {
     }
 
-    public function purgeExpired(int $now): void {
+    public function purgeExpired(int $now): int {
         $qb = $this->db->getQueryBuilder();
         $qb->delete(self::TABLE)
             ->where($qb->expr()->lte('expires_at', $qb->createNamedParameter($now, IQueryBuilder::PARAM_INT)));
-        $qb->executeStatement();
+        return $qb->executeStatement();
     }
 
     private function purgeExpiredForFile(int $fileId, int $now): void {
@@ -104,7 +104,7 @@ class LockService {
      */
     public function acquire(int $fileId, string $uid, string $displayName, string $tabId, bool $force = false): array {
         $now = time();
-        $this->purgeExpired($now);
+        $this->purgeExpiredForFile($fileId, $now);
 
         $safeTabId = self::truncateUtf8($tabId, 64) ?: 'default';
         $safeDisplayName = self::truncateUtf8($displayName, 128) ?: self::truncateUtf8($uid, 128);

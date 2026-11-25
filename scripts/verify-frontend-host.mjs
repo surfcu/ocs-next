@@ -278,7 +278,7 @@ async function runTestAFrameBootWorkerUrl() {
       wasmBg: `/custom_apps/opencadstudio/public/wasm/${manifest.wasm}`,
       workerVer: manifest.workerVersion,
       metaUrlTemplate: '/index.php/apps/opencadstudio/meta/__OCS_META__',
-      fontUrlTemplate: '/index.php/apps/opencadstudio/font/__OCS_FONT__',
+      fontUrlTemplate: '/index.php/apps/opencadstudio/font/__OCS_FONT__?v=abc123def456',
     },
   })
   const loadingEl = makeElement('loading')
@@ -379,14 +379,71 @@ async function runTestAFrameBootWorkerUrl() {
   await fakeWin.fetch('fonts/latin.ttf')
   await fakeWin.fetch('fonts/japanese.ttf')
   assert(
-    fetchUrls.includes('/index.php/apps/opencadstudio/font/latin.ttf'),
-    `Expected latin font URL rewrite in fetchUrls, got: ${fetchUrls.join(', ')}`
+    fetchUrls.includes('/index.php/apps/opencadstudio/font/latin.ttf?v=abc123def456'),
+    `Expected versioned latin font URL rewrite in fetchUrls, got: ${fetchUrls.join(', ')}`
   )
   assert(
-    fetchUrls.includes('/index.php/apps/opencadstudio/font/japanese.ttf'),
-    `Expected japanese font URL rewrite in fetchUrls, got: ${fetchUrls.join(', ')}`
+    fetchUrls.includes('/index.php/apps/opencadstudio/font/japanese.ttf?v=abc123def456'),
+    `Expected versioned japanese font URL rewrite in fetchUrls, got: ${fetchUrls.join(', ')}`
   )
-  pass(`Test A: js/frame-boot.js rewrites string & URL ocs-parse-worker.js with ?b=${manifest.workerVersion} and rewrites meta JSON & fonts`)
+
+  const runBootErrorCase = (datasetOverrides, hasWebgl2) => {
+    const errors = []
+    const errBody = makeElement('ocs-frame-body', { dataset: datasetOverrides })
+    const errLoading = makeElement('loading')
+    const errSub = makeElement('loading-sub')
+    const parentWin = { postMessage: (msg) => errors.push(msg) }
+    const win = {
+      location: { origin: BASE_URL, href: `${BASE_URL}/frame?embed=1`, search: '?embed=1' },
+      parent: parentWin,
+      Worker: FakeWorker,
+      fetch: async () => new Response('{}', { status: 200 }),
+      addEventListener() {},
+      dispatchEvent() {},
+    }
+    const doc = {
+      body: errBody,
+      documentElement: { lang: 'en', dir: 'ltr', dataset: {} },
+      getElementById: (id) =>
+        id === 'ocs-frame-body' ? errBody : id === 'loading' ? errLoading : id === 'loading-sub' ? errSub : null,
+      createElement: () => ({
+        getContext: () => (hasWebgl2 ? { getExtension: () => ({ loseContext() {} }) } : null),
+      }),
+    }
+    const errCtx = vm.createContext({
+      window: win,
+      document: doc,
+      navigator: { languages: ['en-US'] },
+      localStorage: { getItem: () => null },
+      WebAssembly,
+      URL,
+      URLSearchParams,
+      performance,
+      console,
+      setTimeout,
+      clearTimeout,
+    })
+    new vm.Script(frameBootCode, { filename: 'js/frame-boot.js' }).runInContext(errCtx)
+    return errors
+  }
+
+  const missingErrs = runBootErrorCase({ bundleMissing: '1', wasmBase: '', wasmJs: '', wasmBg: '' }, true)
+  assert.equal(missingErrs[0]?.type, 'ocs:error')
+  assert.equal(missingErrs[0]?.code, 'bundle_missing')
+
+  const webglErrs = runBootErrorCase(
+    {
+      bundleMissing: '0',
+      wasmBase: '/custom_apps/opencadstudio/public/wasm/',
+      wasmJs: `/custom_apps/opencadstudio/public/wasm/${manifest.js}`,
+      wasmBg: `/custom_apps/opencadstudio/public/wasm/${manifest.wasm}`,
+    },
+    false
+  )
+  assert.equal(webglErrs[0]?.type, 'ocs:error')
+  assert.equal(webglErrs[0]?.code, 'webgl2_unsupported')
+
+  pass(`Test A: js/frame-boot.js rewrites worker (?b=${manifest.workerVersion}), meta JSON, versioned fonts, and bundle_missing/webgl2_unsupported errors`)
 }
 
 async function runTestB0FilesActionRegistration(adminToken) {
@@ -1811,12 +1868,13 @@ async function main() {
 
     // Second save while still in same session must save IN-PLACE to adopted copy (Opus Item 2)
     await tab1.els['ocs-save-btn'].click()
+    const adoptedEdit2Bytes = Buffer.concat([v2DxfBytes, Buffer.from('\n999\nADOPTED_EDIT2\n')])
     tab1.dispatchFromFrame({
       type: 'ocs:save',
       saveId: 'save-adopted-inplace',
       name: 'viewport_associations.dxf',
       format: 'dxf',
-      buffer: Buffer.concat([v2DxfBytes, Buffer.from('\n999\nADOPTED_EDIT2\n')]),
+      buffer: adoptedEdit2Bytes,
     })
     const inplaceAck = await waitFor(
       () => tab1.outboundMessages.find((m) => m.type === 'ocs:saved' && m.saveId === 'save-adopted-inplace'),
@@ -1825,6 +1883,56 @@ async function main() {
     assert.equal(inplaceAck.ok, true)
     assert.equal(inplaceAck.name, adoptedPath, 'Second Save must target adopted copy in-place')
     assert.equal(tab1.els['ocs-status'].textContent, 'Saved')
+
+    // V1: Sub-second same-size external PUT (no sleep!) must be caught via oc:checksums guard
+    const adoptedDavPath = `/remote.php/dav/files/${encodeURIComponent(NC_USER)}/${adoptedPath
+      .split('/')
+      .map((s) => encodeURIComponent(s))
+      .join('/')}`
+    const subsecSameSizeBytes = Buffer.from(
+      adoptedEdit2Bytes.toString('latin1').replace('ADOPTED_EDIT2', 'SUBSEC_MUTAT2'),
+      'latin1'
+    )
+    assert.equal(subsecSameSizeBytes.byteLength, adoptedEdit2Bytes.byteLength)
+    assert.equal(subsecSameSizeBytes.equals(adoptedEdit2Bytes), false)
+    const subsecMutPut = await adminClient.davFetch(adoptedDavPath, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'OC-Checksum': `SHA256:${sha256Hex(subsecSameSizeBytes)}`,
+      },
+      body: subsecSameSizeBytes,
+    })
+    assert(subsecMutPut.ok, `Sub-second same-size PUT failed: HTTP ${subsecMutPut.status}`)
+    await subsecMutPut.arrayBuffer()
+
+    await tab1.els['ocs-save-btn'].click()
+    tab1.dispatchFromFrame({
+      type: 'ocs:save',
+      saveId: 'save-subsec-checksum',
+      name: adoptedPath.split('/').pop(),
+      format: 'dxf',
+      buffer: Buffer.concat([v2DxfBytes, Buffer.from('\n999\nADOPTED_EDIT3\n')]),
+    })
+    await waitFor(
+      () => tab1.els['ocs-conflict-modal'].hidden === false,
+      () => `Sub-second same-size checksum conflict modal must appear without waiting for ETag mtime bucket (status=${tab1.els['ocs-status'].textContent})`
+    )
+    assert.equal(tab1.els['ocs-editor-frame'].inert, true, 'Conflict modal must set frame inert while open')
+    await tab1.els['ocs-conflict-cancel-btn'].click()
+    const subsecCancelAck = await waitFor(
+      () => tab1.outboundMessages.find((m) => m.type === 'ocs:saved' && m.saveId === 'save-subsec-checksum'),
+      'Sub-second checksum conflict cancel ack'
+    )
+    assert.equal(subsecCancelAck.ok, false)
+    assert.equal(tab1.els['ocs-editor-frame'].inert, false, 'Conflict modal close must clear frame inert')
+    const afterSubsecRes = await adminClient.davFetch(adoptedDavPath)
+    const afterSubsecBuf = Buffer.from(await afterSubsecRes.arrayBuffer())
+    assert.equal(
+      sha256Hex(afterSubsecBuf),
+      sha256Hex(subsecSameSizeBytes),
+      'Sub-second same-size concurrent edit must NOT be overwritten'
+    )
 
     // Third save with explicit Save-as-copy checked must NOT nest timestamps (`x (ts1) (ts2).dxf`)
     tab1.els['ocs-save-as-copy'].checked = true
@@ -2270,7 +2378,64 @@ async function main() {
     } finally {
       race404Tab.destroy()
     }
-    pass('Test H: large-drawing gate, deferred iframe load, Ctrl+S isolation, save-watchdog, and L5 failed-open lock release passed')
+
+    // Missing ETag fallback (M3): stripping ETag from GET forces Save-as-copy without in-place PUT
+    const noEtagSsr = { ...baseHSsr, deferredSrc: false }
+    const noEtagTab = await mountEditorHost({
+      client: adminClient,
+      ssr: noEtagSsr,
+      editorHostCode,
+      sessionStorageMap: new Map(),
+      broadcastChannelHub: bcHub,
+      fetchInterceptor: async ({ url, method, input, init }) => {
+        if (method === 'GET' && url.endsWith('/CAD/viewport_associations.dxf')) {
+          const realRes = await adminClient.fetch(input, init)
+          const buf = await realRes.arrayBuffer()
+          return new Response(buf, {
+            status: 200,
+            headers: { 'Content-Type': 'application/octet-stream' },
+          })
+        }
+        return null
+      },
+    })
+    try {
+      noEtagTab.dispatchFromFrame({ type: 'ocs:ready', version: '2026.46' })
+      const noEtagOpen = await waitFor(
+        () => noEtagTab.outboundMessages.find((m) => m.type === 'ocs:open'),
+        'Missing-ETag ocs:open'
+      )
+      assert.equal(noEtagOpen.readOnly, false)
+      noEtagTab.dispatchFromFrame({ type: 'ocs:loaded', name: noEtagOpen.name, readOnly: false })
+      const idxBeforeNoEtagSave = noEtagTab.fetchHistory.length
+      await noEtagTab.els['ocs-save-btn'].click()
+      noEtagTab.dispatchFromFrame({
+        type: 'ocs:save',
+        saveId: 'save-missing-etag',
+        name: 'viewport_associations.dxf',
+        format: 'dxf',
+        buffer: v2DxfBytes,
+      })
+      const noEtagAck = await waitFor(
+        () => noEtagTab.outboundMessages.find((m) => m.type === 'ocs:saved' && m.saveId === 'save-missing-etag'),
+        'Missing-ETag forced copy save ack'
+      )
+      assert.equal(noEtagAck.ok, true)
+      createdCopiesToDelete.push(noEtagAck.name)
+      assert.match(noEtagAck.name, /^CAD\/viewport_associations \([^)]+\)\.dxf$/)
+      assert.match(noEtagTab.els['ocs-status'].textContent, /^Saved as copy \(missing ETag\): /)
+      assert.equal(
+        noEtagTab.fetchHistory
+          .slice(idxBeforeNoEtagSave)
+          .some((r) => r.method === 'PUT' && r.url.endsWith('/CAD/viewport_associations.dxf')),
+        false,
+        'Missing ETag session must NOT issue an in-place PUT'
+      )
+      await noEtagTab.triggerPageHide()
+    } finally {
+      noEtagTab.destroy()
+    }
+    pass('Test H: large-drawing gate, deferred iframe load, Ctrl+S isolation, save-watchdog, L5 lock release, and missing-ETag copy fallback passed')
 
     console.log('ALL FRONTEND HOST LIVE INTEGRATION TESTS PASSED')
   } finally {

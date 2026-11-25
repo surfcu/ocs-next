@@ -97,8 +97,59 @@ class EditorController extends Controller {
         try {
             $userFolder = $this->rootFolder->getUserFolder($user->getUID());
             $nodes = $userFolder->getById($fileId);
+
+            if ($nodes === []) {
+                return $renderError(
+                    'Drawing not found',
+                    'This file does not exist or you do not have permission to access it.'
+                );
+            }
+
+            $file = null;
+            foreach ($nodes as $candidate) {
+                if (!$candidate instanceof File) {
+                    continue;
+                }
+                if ($file === null) {
+                    $file = $candidate;
+                }
+                if (($candidate->getPermissions() & Constants::PERMISSION_UPDATE) === Constants::PERMISSION_UPDATE) {
+                    $file = $candidate;
+                    break;
+                }
+            }
+
+            if (!($file instanceof File)) {
+                return $renderError(
+                    'Not a CAD file',
+                    'Only individual .dwg and .dxf files can be opened in Open CAD Studio.'
+                );
+            }
+
+            $fileName = $file->getName();
+            $ext = strtolower(pathinfo($fileName, PATHINFO_EXTENSION));
+            if (!in_array($ext, self::ALLOWED_EXTENSIONS, true)) {
+                return $renderError(
+                    'Not a CAD file',
+                    'Only individual .dwg and .dxf files can be opened in Open CAD Studio.'
+                );
+            }
+
+            $relativePath = ltrim((string)$userFolder->getRelativePath($file->getPath()), '/');
+            $parentDir = dirname('/' . $relativePath);
+            if ($parentDir === '.' || $parentDir === '\\') {
+                $parentDir = '/';
+            }
+            $backToFilesUrl = $this->urlGenerator->linkToRoute('files.view.index', ['dir' => $parentDir]);
+            $canWrite = ($file->getPermissions() & Constants::PERMISSION_UPDATE) === Constants::PERMISSION_UPDATE;
+
+            $canonicalFileId = $file->getId();
+            $fileSize = max(0, (int)$file->getSize());
         } catch (NotFoundException | InvalidPathException | InvalidCharacterInPathException) {
-            $nodes = [];
+            return $renderError(
+                'Drawing not found',
+                'This file does not exist or you do not have permission to access it.'
+            );
         } catch (ForbiddenException | NotPermittedException) {
             return $renderError(
                 'Permission denied',
@@ -111,56 +162,19 @@ class EditorController extends Controller {
             );
         }
 
-        if ($nodes === []) {
-            return $renderError(
-                'Drawing not found',
-                'This file does not exist or you do not have permission to access it.'
-            );
+        $activeLock = null;
+        try {
+            $activeLock = $this->lockService->getActiveLock($canonicalFileId);
+        } catch (\Throwable $e) {
+            $this->logger->error('Failed to look up active edit lock in editor', [
+                'app' => Application::APP_ID,
+                'fileId' => $canonicalFileId,
+                'exception' => $e,
+            ]);
+            $activeLock = null;
         }
-
-        $file = null;
-        foreach ($nodes as $candidate) {
-            if (!$candidate instanceof File) {
-                continue;
-            }
-            if ($file === null) {
-                $file = $candidate;
-            }
-            if (($candidate->getPermissions() & Constants::PERMISSION_UPDATE) === Constants::PERMISSION_UPDATE) {
-                $file = $candidate;
-                break;
-            }
-        }
-
-        if (!($file instanceof File)) {
-            return $renderError(
-                'Not a CAD file',
-                'Only individual .dwg and .dxf files can be opened in Open CAD Studio.'
-            );
-        }
-
-        $ext = strtolower(pathinfo($file->getName(), PATHINFO_EXTENSION));
-        if (!in_array($ext, self::ALLOWED_EXTENSIONS, true)) {
-            return $renderError(
-                'Not a CAD file',
-                'Only individual .dwg and .dxf files can be opened in Open CAD Studio.'
-            );
-        }
-
-        $relativePath = ltrim((string)$userFolder->getRelativePath($file->getPath()), '/');
-        $parentDir = dirname('/' . $relativePath);
-        if ($parentDir === '.' || $parentDir === '\\') {
-            $parentDir = '/';
-        }
-        $backToFilesUrl = $this->urlGenerator->linkToRoute('files.view.index', ['dir' => $parentDir]);
-        $canWrite = ($file->getPermissions() & Constants::PERMISSION_UPDATE) === Constants::PERMISSION_UPDATE;
-
-        $canonicalFileId = $file->getId();
-        $activeLock = $this->lockService->getActiveLock($canonicalFileId);
         $lockedByOther = ($activeLock !== null && $activeLock['holderUid'] !== $user->getUID());
         $lockedBy = $lockedByOther ? ($activeLock['holderDisplayName'] ?: $activeLock['holderUid']) : '';
-
-        $fileSize = max(0, (int)$file->getSize());
         $rawWarnBytes = (string)self::DEFAULT_LARGE_FILE_WARN_BYTES;
         try {
             $valType = $this->appConfig->getValueType(Application::APP_ID, 'large_file_warn_bytes');
@@ -301,11 +315,17 @@ class EditorController extends Controller {
         }
 
         $createExclusively = function (string $targetName) use ($folder, $bytes): File {
-            $lockKey = 'opencadstudio/create/' . $folder->getId() . '/' . hash('sha256', strtolower($targetName));
+            $targetLower = mb_strtolower($targetName, 'UTF-8');
+            $lockKey = 'opencadstudio/create/' . $folder->getId() . '/' . hash('sha256', $targetLower);
             $this->lockingProvider->acquireLock($lockKey, ILockingProvider::LOCK_EXCLUSIVE, $targetName);
             try {
                 if ($folder->nodeExists($targetName)) {
                     throw new AlreadyExistsException('File already exists');
+                }
+                foreach ($folder->getDirectoryListing() as $existing) {
+                    if (mb_strtolower($existing->getName(), 'UTF-8') === $targetLower) {
+                        throw new AlreadyExistsException('File already exists');
+                    }
                 }
                 return $folder->newFile($targetName, $bytes);
             } finally {
@@ -322,9 +342,13 @@ class EditorController extends Controller {
             if ($explicitName !== null) {
                 $newFile = $createExclusively($explicitName);
             } else {
+                $existingLower = [];
+                foreach ($folder->getDirectoryListing() as $existing) {
+                    $existingLower[mb_strtolower($existing->getName(), 'UTF-8')] = true;
+                }
                 for ($attempt = 1; $attempt <= 50; $attempt++) {
                     $candidate = $attempt === 1 ? 'Untitled.dxf' : "Untitled ({$attempt}).dxf";
-                    if ($folder->nodeExists($candidate)) {
+                    if (isset($existingLower[mb_strtolower($candidate, 'UTF-8')]) || $folder->nodeExists($candidate)) {
                         continue;
                     }
                     try {
@@ -401,6 +425,11 @@ class EditorController extends Controller {
         $appRoot = __DIR__ . '/../..';
         $cssVer = substr(md5((string)@filemtime($appRoot . '/css/frame.css')), 0, 8);
         $bootVer = substr(md5((string)@filemtime($appRoot . '/js/frame-boot.js')), 0, 8);
+        $fontVer = $this->fontPackService->getCatalogVersion();
+        $fontUrlTemplate = $this->urlGenerator->linkToRoute(
+            Application::APP_ID . '.editor.font',
+            ['name' => '__OCS_FONT__']
+        ) . ($fontVer !== '' ? ('?v=' . $fontVer) : '');
 
         $response = new TemplateResponse(
             Application::APP_ID,
@@ -418,10 +447,7 @@ class EditorController extends Controller {
                     Application::APP_ID . '.editor.meta',
                     ['name' => '__OCS_META__']
                 ),
-                'fontUrlTemplate' => $this->urlGenerator->linkToRoute(
-                    Application::APP_ID . '.editor.font',
-                    ['name' => '__OCS_FONT__']
-                ),
+                'fontUrlTemplate' => $fontUrlTemplate,
             ],
             TemplateResponse::RENDER_AS_BLANK
         );
@@ -443,7 +469,12 @@ class EditorController extends Controller {
         $csp->addAllowedImageDomain('blob:');
         $csp->addAllowedFontDomain("'self'");
         $csp->addAllowedFontDomain('data:');
-        $csp->addAllowedFrameAncestorDomain("'self'");
+        if (method_exists($csp, 'addAllowedFrameAncestorDomain')) {
+            $csp->addAllowedFrameAncestorDomain("'self'");
+        }
+        if (method_exists($csp, 'addAllowedFormActionDomain')) {
+            $csp->addAllowedFormActionDomain("'none'");
+        }
 
         $response->setContentSecurityPolicy($csp);
         return $response;
@@ -500,7 +531,7 @@ class EditorController extends Controller {
                 if ($candidate === '*' || $candidate === $etag || $candidate === ('W/' . $etag)) {
                     return new DataDisplayResponse('', Http::STATUS_NOT_MODIFIED, [
                         'ETag' => $etag,
-                        'Cache-Control' => 'public, max-age=31536000, immutable',
+                        'Cache-Control' => 'private, max-age=31536000, immutable',
                     ]);
                 }
             }
@@ -510,7 +541,7 @@ class EditorController extends Controller {
             'Content-Type' => 'font/ttf',
             'Content-Length' => (string)$resolved['size'],
             'ETag' => $etag,
-            'Cache-Control' => 'public, max-age=31536000, immutable',
+            'Cache-Control' => 'private, max-age=31536000, immutable',
             'X-Content-Type-Options' => 'nosniff',
         ];
 

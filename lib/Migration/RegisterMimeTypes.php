@@ -31,19 +31,33 @@ class RegisterMimeTypes implements IRepairStep {
             : (\OC::$SERVERROOT . '/config');
         $configDir = rtrim($rawConfigDir, '/\\');
         $distPath = rtrim(\OC::$SERVERROOT, '/\\') . '/resources/config/mimetypemapping.dist.json';
-        $dist = is_file($distPath)
-            ? (json_decode((string)file_get_contents($distPath), true) ?: [])
-            : [];
-
-        $missingExts = [];
-        foreach (self::MIME_MAPPINGS as $ext => $mimes) {
-            if (!isset($dist[$ext])) {
-                $missingExts[$ext] = $mimes;
+        $distValid = true;
+        $dist = [];
+        if (is_file($distPath)) {
+            $rawDist = @file_get_contents($distPath);
+            $decodedDist = is_string($rawDist) ? json_decode($rawDist, true) : null;
+            if (!is_string($rawDist) || !is_array($decodedDist) || json_last_error() !== JSON_ERROR_NONE) {
+                $distValid = false;
+                $output->warning(
+                    'Skipping automatic update of mimetypemapping.json because '
+                    . basename($distPath) . ' could not be read or parsed.'
+                );
+            } else {
+                $dist = $decodedDist;
             }
         }
 
-        if ($missingExts !== []) {
-            $this->mergeJsonFile($configDir . '/mimetypemapping.json', $missingExts, $output);
+        if ($distValid) {
+            $missingExts = [];
+            foreach (self::MIME_MAPPINGS as $ext => $mimes) {
+                if (!isset($dist[$ext])) {
+                    $missingExts[$ext] = $mimes;
+                }
+            }
+
+            if ($missingExts !== []) {
+                $this->mergeJsonFile($configDir . '/mimetypemapping.json', $missingExts, $output);
+            }
         }
         $this->mergeJsonFile($configDir . '/mimetypealiases.json', self::MIME_ALIASES, $output);
     }

@@ -155,10 +155,11 @@ FILES_ACTION_SRC="$(grep -o 'opencadstudio/js/files-action\.js[^"]*' "${TMP_DIR}
 [[ -n "${FILES_ACTION_SRC}" ]] || fail "/apps/files/ missing files-action.js script"
 pass "/apps/files/ loads files-action.css and ${FILES_ACTION_SRC}"
 
+FONT_CAT_VER="$(sha256sum "${ROOT_DIR}/public/wasm/font-catalog.json" | cut -c 1-12)"
 curl -sS -b "${ADMIN_JAR}" "${BASE_URL}/index.php/apps/opencadstudio/frame?embed=1" -o "${TMP_DIR}/frame.html"
 grep -q "data-worker-ver=\"${WORKER_VER}\"" "${TMP_DIR}/frame.html" || fail "/frame missing data-worker-ver=\"${WORKER_VER}\""
-grep -q 'data-font-url-template="' "${TMP_DIR}/frame.html" || fail "/frame missing data-font-url-template"
-pass "/frame exposes data-worker-ver=\"${WORKER_VER}\" and fontUrlTemplate"
+grep -qE "data-font-url-template=\"[^\"]*\?v=${FONT_CAT_VER}\"" "${TMP_DIR}/frame.html" || fail "/frame missing versioned data-font-url-template (?v=${FONT_CAT_VER})"
+pass "/frame exposes data-worker-ver=\"${WORKER_VER}\" and versioned fontUrlTemplate"
 
 DXF_ID="$(get_file_id "${NC_USER}" "files/CAD/viewport_associations.dxf")"
 DWG_ID="$(get_file_id "${NC_USER}" "files/CAD/page-setups-metric.dwg")"
@@ -376,6 +377,12 @@ echo "=== 4. Checking POST /new (explicit name, 409 duplicate, 400 validation, U
 curl -sS -u "${NC_USER}:${NC_PASS}" -X DELETE "${BASE_URL}/remote.php/dav/files/${NC_USER}/CAD/_verify_new" >/dev/null 2>&1 || true
 curl -fsS -u "${NC_USER}:${NC_PASS}" -X MKCOL "${BASE_URL}/remote.php/dav/files/${NC_USER}/CAD/_verify_new"
 
+NEW_CSRF_CODE="$(curl -sS -o /dev/null -w '%{http_code}' -b "${ADMIN_JAR}" -X POST \
+    -H 'Content-Type: application/json' \
+    -d '{"dir":"/CAD/_verify_new","name":"nocsrf"}' \
+    "${BASE_URL}/index.php/apps/opencadstudio/new")"
+[[ "${NEW_CSRF_CODE}" != "200" && "${NEW_CSRF_CODE}" != "201" ]] || fail "POST /new unexpectedly succeeded without CSRF token (${NEW_CSRF_CODE})"
+
 NEW_EXP_CODE="$(curl -sS -o "${TMP_DIR}/new_exp.json" -w '%{http_code}' -b "${ADMIN_JAR}" -X POST \
     -H 'Content-Type: application/json' -H "requesttoken: ${ADMIN_TOKEN}" \
     -d '{"dir":"/CAD/_verify_new","name":"floorplan"}' \
@@ -385,6 +392,13 @@ NEW_EXP_NAME="$(json_field "$(cat "${TMP_DIR}/new_exp.json")" "fileName")"
 [[ "${NEW_EXP_NAME}" == "floorplan.dxf" ]] || fail "Expected floorplan.dxf, got ${NEW_EXP_NAME}"
 curl -fsS -u "${NC_USER}:${NC_PASS}" "${BASE_URL}/remote.php/dav/files/${NC_USER}/CAD/_verify_new/floorplan.dxf" -o "${TMP_DIR}/dl_floorplan.dxf"
 cmp -s "${TMP_DIR}/dl_floorplan.dxf" "${ROOT_DIR}/resources/blank.dxf" || fail "Created floorplan.dxf bytes differ from resources/blank.dxf"
+
+# V2: case-insensitive collision must reject Floorplan.dxf even when Storage/filecache is case-sensitive
+NEW_CI_CODE="$(curl -sS -o "${TMP_DIR}/new_ci.json" -w '%{http_code}' -b "${ADMIN_JAR}" -X POST \
+    -H 'Content-Type: application/json' -H "requesttoken: ${ADMIN_TOKEN}" \
+    -d '{"dir":"/CAD/_verify_new","name":"Floorplan.dxf"}' \
+    "${BASE_URL}/index.php/apps/opencadstudio/new")"
+[[ "${NEW_CI_CODE}" == "409" && -n "$(json_field "$(cat "${TMP_DIR}/new_ci.json")" "error")" ]] || fail "Expected 409 JSON error on case-variant POST /new Floorplan.dxf, got ${NEW_CI_CODE}: $(cat "${TMP_DIR}/new_ci.json")"
 
 NEW_DUP_CODE="$(curl -sS -o "${TMP_DIR}/new_dup.json" -w '%{http_code}' -b "${ADMIN_JAR}" -X POST \
     -H 'Content-Type: application/json' -H "requesttoken: ${ADMIN_TOKEN}" \
@@ -498,7 +512,15 @@ RESTORED_SHA="$(sha256sum "${TMP_DIR}/restored.dxf" | awk '{print $1}')"
 curl -fsS -u "${NC_USER}:${NC_PASS}" -X DELETE "${VER_URL}" >/dev/null
 pass "files_versions WebDAV MOVE restore recovered exact V1 bytes"
 
-echo "=== 6. Running compiled frontend host + worker integration checks ==="
+echo "=== 6. Checking JS bundle freshness and running compiled frontend host + worker integration checks ==="
+for bundle in files-action.js editor-host.js frame-boot.js admin-settings.js; do
+    [[ -f "${ROOT_DIR}/js/${bundle}" ]] || fail "Missing built bundle js/${bundle}"
+    if [[ "${ROOT_DIR}/src/${bundle}" -nt "${ROOT_DIR}/js/${bundle}" ]]; then
+        fail "Stale built bundle: src/${bundle} is newer than js/${bundle} (run npm run build)"
+    fi
+done
+pass "Built js/*.js bundles are up to date with src/*.js"
+
 docker exec "${CONTAINER_NAME}" php -r '
     $dbPath = is_file("/var/www/html/data/nextcloud.db") ? "/var/www/html/data/nextcloud.db" : "/var/www/html/data/owncloud.db";
     $db = new SQLite3($dbPath);
@@ -560,7 +582,9 @@ echo "=== 8. Checking allowlisted slim release tarball packaging (scripts/packag
 rm -f "${ROOT_DIR}/dist/opencadstudio-"*-slim.tar.gz*
 "${ROOT_DIR}/scripts/package-release.sh" >/dev/null
 (cd "${ROOT_DIR}/dist" && sha256sum -c opencadstudio-0.2.0.tar.gz.sha256 >/dev/null)
-pass "Release tarball dist/opencadstudio-0.2.0.tar.gz packaged and verified"
+TAR_ENTRIES="$(tar -tzf "${ROOT_DIR}/dist/opencadstudio-0.2.0.tar.gz")"
+grep -qx 'opencadstudio/public/wasm/LICENSE' <<< "${TAR_ENTRIES}" || fail "Release tarball missing public/wasm/LICENSE"
+pass "Release tarball dist/opencadstudio-0.2.0.tar.gz packaged and verified (including GPL-3.0 LICENSE)"
 
 echo "=== 9. Checking Admin Settings UI, SHA-256 font pack downloader, and IAppData font serving ==="
 MOCK_FONT_DIR="/tmp/ocs-mock-fonts-$$"
@@ -596,7 +620,13 @@ pass "Admin settings page renders cleanly with #ocs-admin-settings"
 VIEWER_SETTINGS_CODE="$(curl -sS -b "${VIEWER_JAR}" -o /dev/null -w '%{http_code}' \
     "${BASE_URL}/index.php/apps/opencadstudio/settings/fonts")"
 [[ "${VIEWER_SETTINGS_CODE}" == "403" ]] || fail "Expected 403 for non-admin settings/fonts, got ${VIEWER_SETTINGS_CODE}"
-pass "Non-admin access to /settings/fonts rejected with HTTP 403"
+VIEWER_CFG_CODE="$(curl -sS -b "${VIEWER_JAR}" -X POST -H 'Content-Type: application/json' -H "requesttoken: ${VIEWER_TOKEN}" \
+    -d '{"largeFileWarnMib":"20"}' -o /dev/null -w '%{http_code}' "${BASE_URL}/index.php/apps/opencadstudio/settings/config")"
+[[ "${VIEWER_CFG_CODE}" == "403" ]] || fail "Expected 403 for non-admin POST /settings/config, got ${VIEWER_CFG_CODE}"
+NOCSRF_CFG_CODE="$(curl -sS -b "${ADMIN_JAR}" -X POST -H 'Content-Type: application/json' \
+    -d '{"largeFileWarnMib":"20"}' -o /dev/null -w '%{http_code}' "${BASE_URL}/index.php/apps/opencadstudio/settings/config")"
+[[ "${NOCSRF_CFG_CODE}" != "200" ]] || fail "Expected CSRF rejection for POST /settings/config without requesttoken (${NOCSRF_CFG_CODE})"
+pass "Non-admin access (403) and missing CSRF rejection verified on settings endpoints"
 
 ADMIN_LIST_CODE="$(curl -sS -b "${ADMIN_JAR}" -o "${TMP_DIR}/font_packs.json" -w '%{http_code}' \
     "${BASE_URL}/index.php/apps/opencadstudio/settings/fonts")"
@@ -626,7 +656,10 @@ for stem in latin greek; do
     FONT_HDR="$(tr -d '\r' < "${TMP_DIR}/font_${stem}.hdr")"
     grep -qi '^HTTP/.* 200' <<< "${FONT_HDR}" || fail "Bundled font ${stem}.ttf did not return 200"
     grep -qi '^Content-Type: font/ttf' <<< "${FONT_HDR}" || fail "Bundled font ${stem}.ttf missing Content-Type: font/ttf"
-    grep -qi '^Cache-Control:.*public, max-age=31536000, immutable' <<< "${FONT_HDR}" || fail "Bundled font ${stem}.ttf missing immutable Cache-Control"
+    grep -qi '^Cache-Control:.*private, max-age=31536000, immutable' <<< "${FONT_HDR}" || fail "Bundled font ${stem}.ttf missing private immutable Cache-Control"
+    if grep -qi '^Cache-Control:.*public' <<< "${FONT_HDR}"; then
+        fail "Bundled font ${stem}.ttf must NOT emit Cache-Control: public"
+    fi
     FONT_ETAG="$(grep -i '^ETag:' "${TMP_DIR}/font_${stem}.hdr" | head -n 1 | cut -d':' -f2- | tr -d ' \r')"
     [[ -n "${FONT_ETAG}" ]] || fail "Bundled font ${stem}.ttf missing ETag"
     EXP_SHA="$(python3 - "${ROOT_DIR}/public/wasm/font-catalog.json" "${stem}" <<'PY'
@@ -640,7 +673,7 @@ PY
         "${BASE_URL}/index.php/apps/opencadstudio/font/${stem}.ttf")"
     [[ "${NOT_MOD_CODE}" == "304" ]] || fail "Expected 304 for ${stem}.ttf with If-None-Match ${FONT_ETAG}, got ${NOT_MOD_CODE}"
 done
-pass "Bundled latin.ttf and greek.ttf serve 200/304 with exact SHA-256 ETags"
+pass "Bundled latin.ttf and greek.ttf serve 200/304 with private immutable Cache-Control and exact SHA-256 ETags"
 
 MISSING_FONT_CODE="$(curl -sS -D "${TMP_DIR}/missing_font.hdr" -b "${ADMIN_JAR}" -o /dev/null -w '%{http_code}' \
     "${BASE_URL}/index.php/apps/opencadstudio/font/cyrillic.ttf")"
@@ -652,26 +685,54 @@ TRAV_FONT_CODE="$(curl -sS -b "${ADMIN_JAR}" -o /dev/null -w '%{http_code}' \
 [[ "${TRAV_FONT_CODE}" == "404" || "${TRAV_FONT_CODE}" == "400" ]] || fail "Expected 404/400 for font traversal path, got ${TRAV_FONT_CODE}"
 pass "Uninstalled and invalid font requests return 404 with Cache-Control: no-store"
 
-# Stage mock upstream font server inside container: valid cyrillic.ttf + same-size corrupted arabic.ttf
-docker exec "${CONTAINER_NAME}" mkdir -p "${MOCK_FONT_DIR}"
-cat "${ROOT_DIR}/vendor/OpenCADStudio/web/fonts/cyrillic.ttf" | docker exec -i "${CONTAINER_NAME}" tee "${MOCK_FONT_DIR}/cyrillic.ttf" >/dev/null
-cat "${ROOT_DIR}/vendor/OpenCADStudio/web/fonts/arabic.ttf" | docker exec -i "${CONTAINER_NAME}" tee "${MOCK_FONT_DIR}/arabic.ttf" >/dev/null
+# Stage mock upstream font server inside container: router handles direct/, redir/, and oversize/
+docker exec "${CONTAINER_NAME}" mkdir -p "${MOCK_FONT_DIR}/direct"
+cat "${ROOT_DIR}/vendor/OpenCADStudio/web/fonts/cyrillic.ttf" | docker exec -i "${CONTAINER_NAME}" tee "${MOCK_FONT_DIR}/direct/cyrillic.ttf" >/dev/null
+cat "${ROOT_DIR}/vendor/OpenCADStudio/web/fonts/arabic.ttf" | docker exec -i "${CONTAINER_NAME}" tee "${MOCK_FONT_DIR}/direct/arabic.ttf" >/dev/null
 docker exec "${CONTAINER_NAME}" php -r '
-    $p = $argv[1] . "/arabic.ttf";
+    $p = $argv[1] . "/direct/arabic.ttf";
     $data = file_get_contents($p);
     // Flip a byte after the header so size and TTF magic match, forcing a SHA-256 mismatch
     $pos = strlen($data) - 10;
     $data[$pos] = chr(ord($data[$pos]) ^ 0xFF);
     file_put_contents($p, $data);
+
+    $router = <<<'\''PHP'\''
+<?php
+$uri = parse_url($_SERVER["REQUEST_URI"] ?? "/", PHP_URL_PATH) ?: "/";
+if (str_starts_with($uri, "/redir/")) {
+    $file = basename($uri);
+    header("Location: http://127.0.0.1:18089/direct/" . rawurlencode($file), true, 302);
+    exit;
+}
+if (str_starts_with($uri, "/oversize/")) {
+    $payload = "\x00\x01\x00\x00" . str_repeat("A", 300000);
+    header("Content-Type: font/ttf");
+    header("Content-Length: " . strlen($payload));
+    echo $payload;
+    exit;
+}
+if (str_starts_with($uri, "/direct/")) {
+    $target = __DIR__ . "/direct/" . basename($uri);
+    if (is_file($target)) {
+        header("Content-Type: font/ttf");
+        header("Content-Length: " . filesize($target));
+        readfile($target);
+        exit;
+    }
+}
+http_response_code(404);
+PHP;
+    file_put_contents($argv[1] . "/router.php", $router);
 ' "${MOCK_FONT_DIR}"
-docker exec -d "${CONTAINER_NAME}" bash -lc "php -S 127.0.0.1:18089 -t '${MOCK_FONT_DIR}' >/dev/null 2>&1 & echo \$! > '${MOCK_FONT_DIR}/server.pid'"
+docker exec -d "${CONTAINER_NAME}" bash -lc "php -S 127.0.0.1:18089 -t '${MOCK_FONT_DIR}' '${MOCK_FONT_DIR}/router.php' >/dev/null 2>&1 & echo \$! > '${MOCK_FONT_DIR}/server.pid'"
 for _ in $(seq 1 20); do
-    if docker exec "${CONTAINER_NAME}" curl -fsS "http://127.0.0.1:18089/cyrillic.ttf" -o /dev/null 2>/dev/null; then
+    if docker exec "${CONTAINER_NAME}" curl -fsS "http://127.0.0.1:18089/direct/cyrillic.ttf" -o /dev/null 2>/dev/null; then
         break
     fi
     sleep 0.25
 done
-docker exec "${CONTAINER_NAME}" curl -fsS "http://127.0.0.1:18089/cyrillic.ttf" -o /dev/null || fail "Mock font HTTP server did not become ready"
+docker exec "${CONTAINER_NAME}" curl -fsS "http://127.0.0.1:18089/direct/cyrillic.ttf" -o /dev/null || fail "Mock font HTTP server did not become ready"
 
 docker exec -u www-data "${CONTAINER_NAME}" php occ config:system:set allow_local_remote_servers --value=true --type=boolean >/dev/null
 
@@ -680,10 +741,45 @@ BAD_CFG_CODE="$(curl -sS -b "${ADMIN_JAR}" -X POST -H 'Content-Type: application
     -o /dev/null -w '%{http_code}' "${BASE_URL}/index.php/apps/opencadstudio/settings/config")"
 [[ "${BAD_CFG_CODE}" == "400" ]] || fail "Expected 400 for ftp:// fontSourceBaseUrl, got ${BAD_CFG_CODE}"
 
+for meta_url in 'http://169.254.169.254/' 'http://[::ffff:169.254.169.254]/'; do
+    META_IP_CODE="$(curl -sS -b "${ADMIN_JAR}" -X POST -H 'Content-Type: application/json' -H "requesttoken: ${SETTINGS_TOKEN}" \
+        -d "{\"largeFileWarnMib\":\"20\",\"fontSourceBaseUrl\":\"${meta_url}\"}" \
+        -o /dev/null -w '%{http_code}' "${BASE_URL}/index.php/apps/opencadstudio/settings/config")"
+    [[ "${META_IP_CODE}" == "400" ]] || fail "Expected 400 for metadata/link-local URL ${meta_url}, got ${META_IP_CODE}"
+done
+
+# V9: preserve sub-MiB large_file_warn_bytes when largeFileWarnMib is omitted from saveConfig
+docker exec -u www-data "${CONTAINER_NAME}" php occ config:app:set -n opencadstudio large_file_warn_bytes --type=integer --value="1024" >/dev/null
+wait_for_warn_ssr "1024" "${TMP_DIR}/preserve_wait.html"
+PRESERVE_CFG_CODE="$(curl -sS -b "${ADMIN_JAR}" -X POST -H 'Content-Type: application/json' -H "requesttoken: ${SETTINGS_TOKEN}" \
+    -d '{"fontSourceBaseUrl":"http://127.0.0.1:18089/redir/"}' \
+    -o "${TMP_DIR}/preserve_cfg.json" -w '%{http_code}' "${BASE_URL}/index.php/apps/opencadstudio/settings/config")"
+[[ "${PRESERVE_CFG_CODE}" == "200" ]] || fail "Expected 200 preserving sub-MiB config, got ${PRESERVE_CFG_CODE}: $(cat "${TMP_DIR}/preserve_cfg.json")"
+[[ "$(json_field "$(cat "${TMP_DIR}/preserve_cfg.json")" "largeFileWarnBytes")" == "1024" ]] || fail "Sub-MiB large_file_warn_bytes was clobbered: $(cat "${TMP_DIR}/preserve_cfg.json")"
+[[ "$(json_field "$(cat "${TMP_DIR}/preserve_cfg.json")" "largeFileWarnSubMib")" == "true" ]] || fail "Expected largeFileWarnSubMib=true: $(cat "${TMP_DIR}/preserve_cfg.json")"
+restore_warn_threshold
+
+# V0: HTTP redirect must be refused
+REDIR_CODE="$(curl -sS -b "${ADMIN_JAR}" -X POST -H 'Content-Type: application/json' -H "requesttoken: ${SETTINGS_TOKEN}" \
+    -d '{}' -o "${TMP_DIR}/redir_install.json" -w '%{http_code}' "${BASE_URL}/index.php/apps/opencadstudio/settings/fonts/cyrillic/install")"
+[[ "${REDIR_CODE}" == "502" && "$(json_field "$(cat "${TMP_DIR}/redir_install.json")" "errorCode")" == "download_failed" ]] || fail "Expected 502 download_failed on 302 redirect, got ${REDIR_CODE}: $(cat "${TMP_DIR}/redir_install.json")"
+AFTER_REDIR_FONT="$(curl -sS -b "${ADMIN_JAR}" -o /dev/null -w '%{http_code}' "${BASE_URL}/index.php/apps/opencadstudio/font/cyrillic.ttf")"
+[[ "${AFTER_REDIR_FONT}" == "404" ]] || fail "Redirected font unexpectedly persisted (HTTP ${AFTER_REDIR_FONT})"
+
+# V5: Oversized Content-Length must abort with 422 size_mismatch before saving
+OVERSIZE_CFG_CODE="$(curl -sS -b "${ADMIN_JAR}" -X POST -H 'Content-Type: application/json' -H "requesttoken: ${SETTINGS_TOKEN}" \
+    -d '{"largeFileWarnMib":"20","fontSourceBaseUrl":"http://127.0.0.1:18089/oversize/"}' \
+    -o /dev/null -w '%{http_code}' "${BASE_URL}/index.php/apps/opencadstudio/settings/config")"
+[[ "${OVERSIZE_CFG_CODE}" == "200" ]] || fail "Expected 200 setting oversize fontSourceBaseUrl, got ${OVERSIZE_CFG_CODE}"
+OVERSIZE_CODE="$(curl -sS -b "${ADMIN_JAR}" -X POST -H 'Content-Type: application/json' -H "requesttoken: ${SETTINGS_TOKEN}" \
+    -d '{}' -o "${TMP_DIR}/oversize_install.json" -w '%{http_code}' "${BASE_URL}/index.php/apps/opencadstudio/settings/fonts/cyrillic/install")"
+[[ "${OVERSIZE_CODE}" == "422" && "$(json_field "$(cat "${TMP_DIR}/oversize_install.json")" "errorCode")" == "size_mismatch" ]] || fail "Expected 422 size_mismatch on oversized font, got ${OVERSIZE_CODE}: $(cat "${TMP_DIR}/oversize_install.json")"
+
 SAVE_CFG_CODE="$(curl -sS -b "${ADMIN_JAR}" -X POST -H 'Content-Type: application/json' -H "requesttoken: ${SETTINGS_TOKEN}" \
-    -d '{"largeFileWarnMib":"20","fontSourceBaseUrl":"http://127.0.0.1:18089/"}' \
+    -d '{"largeFileWarnMib":"20","fontSourceBaseUrl":"http://127.0.0.1:18089/direct/"}' \
     -o "${TMP_DIR}/save_cfg.json" -w '%{http_code}' "${BASE_URL}/index.php/apps/opencadstudio/settings/config")"
 [[ "${SAVE_CFG_CODE}" == "200" ]] || fail "Admin POST /settings/config failed (${SAVE_CFG_CODE}): $(cat "${TMP_DIR}/save_cfg.json")"
+pass "Metadata IP block (V10), sub-MiB config preservation (V9), redirect block (V0), and bounded size abort (V5) verified"
 
 VIEWER_INSTALL_CODE="$(curl -sS -b "${VIEWER_JAR}" -X POST -H 'Content-Type: application/json' -H "requesttoken: ${VIEWER_TOKEN}" \
     -d '{}' -o /dev/null -w '%{http_code}' "${BASE_URL}/index.php/apps/opencadstudio/settings/fonts/cyrillic/install")"
@@ -733,5 +829,85 @@ AFTER_REM_CODE="$(curl -sS -D "${TMP_DIR}/after_rem.hdr" -b "${ADMIN_JAR}" -o /d
 [[ "${AFTER_REM_CODE}" == "404" ]] || fail "Expected 404 after removing cyrillic pack, got ${AFTER_REM_CODE}"
 grep -qi '^Cache-Control:.*no-store' <<< "$(tr -d '\r' < "${TMP_DIR}/after_rem.hdr")" || fail "404 after removal missing Cache-Control: no-store"
 pass "Removed cyrillic pack from IAppData and confirmed 404 Cache-Control: no-store"
+
+# V11 & V13: PurgeExpiredLocksJob reaps expired lock rows; RegisterMimeTypes skips corrupt dist JSON with warning
+docker exec -u www-data "${CONTAINER_NAME}" php -r '
+    require_once "/var/www/html/lib/base.php";
+    $db = \OC::$server->get(\OCP\IDBConnection::class);
+    $testFileId = 999999123;
+    $qb = $db->getQueryBuilder();
+    $qb->delete("ocs_file_locks")->where($qb->expr()->eq("file_id", $qb->createNamedParameter($testFileId, \OCP\DB\QueryBuilder\IQueryBuilder::PARAM_INT)))->executeStatement();
+
+    $qb = $db->getQueryBuilder();
+    $qb->insert("ocs_file_locks")->values([
+        "file_id" => $qb->createNamedParameter($testFileId, \OCP\DB\QueryBuilder\IQueryBuilder::PARAM_INT),
+        "owner_uid" => $qb->createNamedParameter("jobtest"),
+        "owner_display_name" => $qb->createNamedParameter("Job Test"),
+        "tab_id" => $qb->createNamedParameter("tab-expired"),
+        "lock_token" => $qb->createNamedParameter("tok-expired"),
+        "acquired_at" => $qb->createNamedParameter(1, \OCP\DB\QueryBuilder\IQueryBuilder::PARAM_INT),
+        "expires_at" => $qb->createNamedParameter(2, \OCP\DB\QueryBuilder\IQueryBuilder::PARAM_INT),
+    ])->executeStatement();
+
+    $job = \OC::$server->get(\OCA\OpenCadStudio\BackgroundJob\PurgeExpiredLocksJob::class);
+    $ref = new ReflectionMethod($job, "run");
+    $ref->setAccessible(true);
+    $ref->invoke($job, null);
+
+    $lockSvc = \OC::$server->get(\OCA\OpenCadStudio\Service\LockService::class);
+    if ($lockSvc->getActiveLock($testFileId) !== null) {
+        fwrite(STDERR, "PurgeExpiredLocksJob failed to clean up expired row\n");
+        exit(1);
+    }
+    $qb = $db->getQueryBuilder();
+    $cnt = (int)$qb->select($qb->func()->count("*"))->from("ocs_file_locks")
+        ->where($qb->expr()->eq("file_id", $qb->createNamedParameter($testFileId, \OCP\DB\QueryBuilder\IQueryBuilder::PARAM_INT)))
+        ->executeQuery()->fetchOne();
+    if ($cnt !== 0) {
+        fwrite(STDERR, "Expired row still present after PurgeExpiredLocksJob (cnt=$cnt)\n");
+        exit(1);
+    }
+
+    $tmpDist = tempnam(sys_get_temp_dir(), "ocs-dist-");
+    file_put_contents($tmpDist, "{bad dist json");
+    $warnings = [];
+    $out = new class($warnings) implements \OCP\Migration\IOutput {
+        public function __construct(private array &$warnings) {}
+        public function debug(string $message): void {}
+        public function info($message) {}
+        public function warning($message) { $this->warnings[] = $message; }
+        public function startProgress($max = 0) {}
+        public function advance($step = 1, $description = "") {}
+        public function finishProgress() {}
+    };
+    $origSrv = \OC::$SERVERROOT;
+    $fakeRoot = sys_get_temp_dir() . "/ocs-fakeroot-" . bin2hex(random_bytes(4));
+    mkdir($fakeRoot . "/resources/config", 0750, true);
+    file_put_contents($fakeRoot . "/resources/config/mimetypemapping.dist.json", "{bad dist json");
+    $fakeCfg = sys_get_temp_dir() . "/ocs-fakecfg-" . bin2hex(random_bytes(4));
+    mkdir($fakeCfg, 0750, true);
+    $origCfg = \OC::$configDir;
+    try {
+        \OC::$SERVERROOT = $fakeRoot;
+        \OC::$configDir = $fakeCfg;
+        $step = new \OCA\OpenCadStudio\Migration\RegisterMimeTypes();
+        $step->run($out);
+        if (is_file($fakeCfg . "/mimetypemapping.json") || count($warnings) !== 1) {
+            fwrite(STDERR, "RegisterMimeTypes did not warn/skip on malformed mimetypemapping.dist.json\n");
+            exit(1);
+        }
+    } finally {
+        \OC::$SERVERROOT = $origSrv;
+        \OC::$configDir = $origCfg;
+        @unlink($tmpDist);
+        @unlink($fakeRoot . "/resources/config/mimetypemapping.dist.json");
+        @rmdir($fakeRoot . "/resources/config");
+        @rmdir($fakeRoot . "/resources");
+        @rmdir($fakeRoot);
+        @unlink($fakeCfg . "/mimetypealiases.json");
+        @rmdir($fakeCfg);
+    }
+'
+pass "PurgeExpiredLocksJob (V11) and RegisterMimeTypes malformed dist JSON guard (V13) verified"
 
 echo "ALL PHASE 2 CLI CHECKS PASSED"

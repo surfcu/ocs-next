@@ -8,11 +8,12 @@ The plan has five phases. **Phase 0** is an isolated browser spike that determin
 ### In scope for personal use
 - Open DWG/DXF from Nextcloud Files — view-only first, then edit and save back
 - Automatic file version on every save, conditional `ETag` conflict protection, plus TTL heartbeat locking while open
-- One target Nextcloud major version initially (the one you run)
+- Nextcloud 31–35 support (verified live against NC 31 and NC 35)
+- Slim release bundle (`latin.ttf` + `greek.ttf`) with Nextcloud Admin Settings UI for large-file warning thresholds and SHA-256-verified on-demand Noto script font packs in `IAppData`
 
 ### Deferred until publishing
-- Public share links, preview/thumbnail generation, translations, admin settings UI
-- Multi-version Nextcloud compatibility matrix, app store signing
+- Public share links, preview/thumbnail generation, translations
+- App Store registration and archive signing
 
 ### Out of scope
 - Real-time collaborative co-editing
@@ -116,7 +117,8 @@ Packaging, licensing polish, and store release once Phase 3 earns confidence.
 
 - [x] Verify license notices: outer Nextcloud app (`AGPL-3.0-or-later` in `info.xml`) + bundled Open CAD Studio WASM assets (`GPL-3.0` [LICENSE](../LICENSE) + [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md), compatible via GPLv3/AGPLv3 §13)
 - [x] Declare `<nextcloud min-version="31" max-version="35" />` *(declared in `appinfo/info.xml` and parameterized in `scripts/dev-nextcloud.sh`; both Nextcloud `31.0.14.1` and `35.0.3.2` — `@nextcloud/files` v3 and v4.0 — passed `./scripts/verify-phase2.sh` in Docker)*
-- [x] Package prebuilt `public/wasm/` assets in the release tarball so Nextcloud admins need no Rust toolchain *(`Makefile` + `scripts/package-release.sh` producing allowlisted `dist/opencadstudio-0.2.0.tar.gz` + `.sha256`)*
+- [x] Package prebuilt `public/wasm/` assets in the release tarball so Nextcloud admins need no Rust toolchain *(`Makefile` + `scripts/package-release.sh` producing allowlisted slim `dist/opencadstudio-0.2.0.tar.gz` (`32.64 MiB`, `opt-level = "s"` + `lto = "thin"`, bundling `latin.ttf` + `greek.ttf` + `OFL.txt` + `font-catalog.json`) + `.sha256`)*
+- [x] Add Nextcloud Admin Settings UI (`Settings → Administration → Open CAD Studio`) for configuring `large_file_warn_bytes`, optional `font_source_base_url`, and downloading/removing optional Noto script font packs into Nextcloud `IAppData` with HTTP 200 + byte-size + font-header + SHA-256 verification *(`FontPackService.php`, `SettingsController.php`, `/apps/opencadstudio/font/{name}`, verified live on NC 31 & 35 in `scripts/verify-phase2.sh` Section 9)*
 - [ ] Display a clear beta/backup recommendation banner matching upstream guidance
 - [ ] Add view-only support for public Nextcloud share links
 - [ ] Add l10n strings, screenshots, `CHANGELOG.md`, and a GitHub issue template requesting Nextcloud + upstream Open CAD Studio versions

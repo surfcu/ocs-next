@@ -4,6 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 IMAGE_NAME="${OCS_DWG_AUDIT_IMAGE:-ocs-dwg-audit:local}"
 ODA_DEB_URL="${OCS_ODA_DEB_URL:-https://www.opendesign.com/guestfiles/get?filename=ODAFileConverter_QT6_lnxX64_11dll.deb}"
+ODA_DEB_SHA256="${OCS_ODA_DEB_SHA256:-}"
 REBUILD_IMAGE=0
 KEEP_WORKDIR=0
 REPORT_PATH=""
@@ -88,6 +89,7 @@ FROM ubuntu:24.04
 
 ENV DEBIAN_FRONTEND=noninteractive
 ARG ODA_DEB_URL
+ARG ODA_DEB_SHA256=""
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
@@ -126,6 +128,12 @@ RUN cd /usr/lib/x86_64-linux-gnu && \
     fi
 
 RUN curl -fsSL "${ODA_DEB_URL}" -o /tmp/oda.deb && \
+    ACTUAL_ODA_SHA="$(sha256sum /tmp/oda.deb | awk '{print $1}')" && \
+    echo "ODAFileConverter .deb SHA-256: ${ACTUAL_ODA_SHA}" && \
+    if [ -n "${ODA_DEB_SHA256}" ] && [ "${ACTUAL_ODA_SHA}" != "${ODA_DEB_SHA256}" ]; then \
+      echo "ERROR: ODA .deb SHA-256 mismatch (expected ${ODA_DEB_SHA256}, got ${ACTUAL_ODA_SHA})" >&2; \
+      exit 1; \
+    fi && \
     dpkg-deb --info /tmp/oda.deb && \
     apt-get update && \
     apt-get install -y --no-install-recommends /tmp/oda.deb && \
@@ -139,7 +147,7 @@ RUN python3 -m venv /opt/venv && \
 ENV PATH="/opt/venv/bin:${PATH}"
 WORKDIR /work
 DOCKERFILE
-  docker build --build-arg "ODA_DEB_URL=${ODA_DEB_URL}" -t "${IMAGE_NAME}" "${CTX}"
+  docker build --build-arg "ODA_DEB_URL=${ODA_DEB_URL}" --build-arg "ODA_DEB_SHA256=${ODA_DEB_SHA256}" -t "${IMAGE_NAME}" "${CTX}"
 fi
 
 mkdir -p \

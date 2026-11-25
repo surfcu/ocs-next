@@ -13,6 +13,7 @@ APP_WASM_DIR="${ROOT_DIR}/public/wasm"
 OCS_REPO="${OCS_REPO:-https://github.com/HakanSeven12/OpenCADStudio.git}"
 # Pin this to a concrete release tag or commit SHA during Phase 0!
 OCS_REF="${OCS_REF:-v2026.46}"
+OCS_EXPECTED_COMMIT="${OCS_EXPECTED_COMMIT:-8b4d27046040b27eb07d3faed7b7472bd7bdaea9}"
 OCS_FORCE_FETCH="${OCS_FORCE_FETCH:-0}"
 OCS_FORCE_BUILD="${OCS_FORCE_BUILD:-0}"
 OCS_OPT_LEVEL="${OCS_OPT_LEVEL:-${OCS_ROOT_OPT_LEVEL:-s}}"
@@ -69,6 +70,10 @@ if [[ "${OCS_FORCE_BUILD}" != "1" ]] \
     ACTUAL_PROFILE="$(tr '\n' ' ' < "${TRUNK_OUT}/.ocs-build-profile" | sed 's/ $//')"
     HEAD_COMMIT="$(git -C "${VENDOR_DIR}" rev-parse --verify HEAD 2>/dev/null || true)"
     TARGET_COMMIT="$(git -C "${VENDOR_DIR}" rev-parse --verify "${OCS_REF}^{commit}" 2>/dev/null || true)"
+    if [[ "${OCS_REF}" == "v2026.46" && -n "${OCS_EXPECTED_COMMIT}" && "${TARGET_COMMIT}" != "${OCS_EXPECTED_COMMIT}" ]]; then
+        echo "Error: OCS_REF '${OCS_REF}' resolved to '${TARGET_COMMIT}', expected '${OCS_EXPECTED_COMMIT}'." >&2
+        exit 1
+    fi
     if [[ -n "${HEAD_COMMIT}" && "${HEAD_COMMIT}" == "${TARGET_COMMIT}" && "${ACTUAL_PROFILE}" == "${EXPECTED_PROFILE}" ]]; then
         PATCHES_APPLIED=1
         for p in "${patches[@]}"; do
@@ -114,6 +119,11 @@ if (( REUSE_EXISTING == 0 )); then
     git -C "${VENDOR_DIR}" reset --hard
     git -C "${VENDOR_DIR}" clean -fd
     git -C "${VENDOR_DIR}" checkout --force "${OCS_REF}"
+    CHECKED_COMMIT="$(git -C "${VENDOR_DIR}" rev-parse --verify HEAD)"
+    if [[ "${OCS_REF}" == "v2026.46" && -n "${OCS_EXPECTED_COMMIT}" && "${CHECKED_COMMIT}" != "${OCS_EXPECTED_COMMIT}" ]]; then
+        echo "Error: Checked-out OCS_REF '${OCS_REF}' is commit '${CHECKED_COMMIT}', expected '${OCS_EXPECTED_COMMIT}'." >&2
+        exit 1
+    fi
 
     WB_LOCK_VER="$(sed -n '/name = "wasm-bindgen"/{n;s/version = "\(.*\)"/\1/p;q;}' "${VENDOR_DIR}/Cargo.lock")"
     if [[ -n "${WB_LOCK_VER}" ]]; then
@@ -353,7 +363,10 @@ PY
         "${APP_WASM_DIR}/ocs-control.js" \
         "${APP_WASM_DIR}/sw.js" \
         "${APP_WASM_DIR}/app.webmanifest" \
-        "${APP_WASM_DIR}/fonts/generate.sh"
+        "${APP_WASM_DIR}/fonts/generate.sh" \
+        "${APP_WASM_DIR}"/logo-*.svg \
+        "${APP_WASM_DIR}"/worker_pkg/*.d.ts
+    cp -p "${VENDOR_DIR}/LICENSE" "${APP_WASM_DIR}/LICENSE"
 
     if [[ "${OCS_KEEP_FONTS}" != "all" && -d "${APP_WASM_DIR}/fonts" ]]; then
         python3 - "${APP_WASM_DIR}/fonts" "${OCS_KEEP_FONTS}" <<'PY'

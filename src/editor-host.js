@@ -78,6 +78,27 @@ function getInitialStoredTabId() {
   }
 }
 
+async function computeSha256Hex(buffer) {
+  try {
+    const subtle = window.crypto?.subtle
+    if (
+      !subtle ||
+      typeof subtle.digest !== 'function' ||
+      !(buffer instanceof ArrayBuffer || ArrayBuffer.isView(buffer))
+    ) {
+      return null
+    }
+    const view =
+      buffer instanceof ArrayBuffer
+        ? new Uint8Array(buffer)
+        : new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength)
+    const digest = await subtle.digest('SHA-256', view)
+    return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('')
+  } catch {
+    return null
+  }
+}
+
 async function fetchPropfindMeta(url) {
   try {
     const res = await axios.request({
@@ -110,13 +131,14 @@ async function fetchPropfindMeta(url) {
     }
     checksumList.sort()
     return {
+      ok: true,
       etag: etagMatch ? unescapeXmlEntities(etagMatch[1].trim()) : null,
       size: sizeMatch ? Number(sizeMatch[1]) : null,
       fileId: idMatch ? Number(idMatch[1]) : null,
       checksums: checksumList.length > 0 ? checksumList.join(' ') : null,
     }
   } catch {
-    return { etag: null, size: null, fileId: null, checksums: null }
+    return { ok: false, etag: null, size: null, fileId: null, checksums: null }
   }
 }
 
@@ -160,6 +182,7 @@ document.addEventListener('DOMContentLoaded', () => {
   let activeExt = extractExtension(originalFileName)
   let editingOriginalDwg = activeExt === 'dwg'
   let lockLost = false
+  let lockLostSameUser = false
   let lockToken = null
   let lockHeartbeatTimer = null
   let lockReady = effectiveReadOnly
@@ -219,6 +242,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (settled) return
         settled = true
         window.clearTimeout(timer)
+        window.clearTimeout(retryTimer)
         claimChannel.removeEventListener('message', onReply)
         activeProbeId = null
         if (claimedByOther) {
@@ -245,7 +269,15 @@ document.addEventListener('DOMContentLoaded', () => {
         }
       }
       claimChannel.addEventListener('message', onReply)
-      const timer = window.setTimeout(() => finish(false), 45)
+      const retryTimer = window.setTimeout(() => {
+        if (settled) return
+        try {
+          claimChannel.postMessage({ type: 'who-owns', tabId: queriedId, probeId })
+        } catch {
+          // ignore retry error
+        }
+      }, 40)
+      const timer = window.setTimeout(() => finish(false), 120)
       try {
         claimChannel.postMessage({ type: 'who-owns', tabId: queriedId, probeId })
       } catch {
@@ -256,6 +288,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   const frame = document.getElementById('ocs-editor-frame')
+  const toolbarEl = document.getElementById('ocs-toolbar')
   const filenameEl = document.getElementById('ocs-filename')
   const modeBadge = document.getElementById('ocs-mode-badge')
   const statusEl = document.getElementById('ocs-status')
@@ -282,6 +315,29 @@ document.addEventListener('DOMContentLoaded', () => {
   const sizeModal = document.getElementById('ocs-size-modal')
   const sizeMessageEl = document.getElementById('ocs-size-message')
   const sizeContinueBtn = document.getElementById('ocs-size-continue-btn')
+  const sizeCancelLink = document.getElementById('ocs-size-cancel-link')
+
+  function setBackgroundInert(isInert) {
+    if (toolbarEl) toolbarEl.inert = Boolean(isInert)
+    if (frame) frame.inert = Boolean(isInert)
+  }
+
+  function trapModalTab(event, candidates) {
+    if (event?.key !== 'Tab') return
+    const focusables = candidates.filter((el) => el && !el.hidden && !el.disabled)
+    if (focusables.length === 0) return
+    const first = focusables[0]
+    const last = focusables[focusables.length - 1]
+    if (event.shiftKey) {
+      if (document.activeElement === first || !focusables.includes(document.activeElement)) {
+        event.preventDefault()
+        last.focus?.()
+      }
+    } else if (document.activeElement === last || !focusables.includes(document.activeElement)) {
+      event.preventDefault()
+      first.focus?.()
+    }
+  }
 
   let currentEtag = null
   let currentSize = null
@@ -340,9 +396,10 @@ document.addEventListener('DOMContentLoaded', () => {
       }
       return
     }
+    canTakeOverLock = Boolean(lockLost && lockLostSameUser && canWrite)
     if (takeOverBtn) {
-      takeOverBtn.hidden = true
-      takeOverBtn.disabled = true
+      takeOverBtn.hidden = !canTakeOverLock
+      takeOverBtn.disabled = !canTakeOverLock || takeOverInFlight
     }
     if (saveCopyWrap) saveCopyWrap.hidden = false
     if (saveCopyCheck) {
@@ -574,6 +631,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const epochAtStart = lockStateEpoch
     if (httpStatus === 401 || httpStatus === 403 || httpStatus === 404) {
       lockLost = true
+      lockLostSameUser = false
       refreshModeUi()
       if (statusEl) {
         statusEl.textContent =
@@ -584,16 +642,20 @@ document.addEventListener('DOMContentLoaded', () => {
       return
     }
 
+    let contendSameUser = Boolean(data?.sameUserOtherTab)
     const davUrl = `${davBase}/${encodeDavPath(activeRelativePath)}`
     const latestMeta = await fetchPropfindMeta(davUrl)
     if (pageHidden || activeFileId !== targetFileId || lockStateEpoch !== epochAtStart) {
       return
     }
-    const etagMatches = Boolean(latestMeta.etag && currentEtag && latestMeta.etag === currentEtag)
+    const etagMatches = Boolean(
+      latestMeta.ok && latestMeta.etag && currentEtag && latestMeta.etag === currentEtag
+    )
     const sizeMatches =
-      currentSize === null || latestMeta.size === null || latestMeta.size === currentSize
+      currentSize === null ||
+      (latestMeta.ok && (latestMeta.size === null || latestMeta.size === currentSize))
     const checksumsMatch =
-      !currentChecksums || !latestMeta.checksums || latestMeta.checksums === currentChecksums
+      !currentChecksums || (latestMeta.ok && latestMeta.checksums === currentChecksums)
 
     // Only attempt re-acquire on TTL expiry / bfcache restore (409) when the server file is unchanged.
     if (httpStatus === 409 && etagMatches && sizeMatches && checksumsMatch && targetFileId) {
@@ -613,12 +675,12 @@ document.addEventListener('DOMContentLoaded', () => {
             return
           }
           const recheckSizeOk =
-            currentSize === null || recheckMeta.size === null || recheckMeta.size === currentSize
+            currentSize === null ||
+            (recheckMeta.ok && (recheckMeta.size === null || recheckMeta.size === currentSize))
           const recheckChecksumsOk =
-            !currentChecksums ||
-            !recheckMeta.checksums ||
-            recheckMeta.checksums === currentChecksums
+            !currentChecksums || (recheckMeta.ok && recheckMeta.checksums === currentChecksums)
           if (
+            recheckMeta.ok &&
             recheckMeta.etag &&
             currentEtag &&
             recheckMeta.etag === currentEtag &&
@@ -627,6 +689,7 @@ document.addEventListener('DOMContentLoaded', () => {
           ) {
             recordAcquiredLock(res.data)
             lockLost = false
+            lockLostSameUser = false
             lockedBy = ''
             startHeartbeat(res.data.heartbeatSeconds)
             refreshModeUi()
@@ -635,20 +698,24 @@ document.addEventListener('DOMContentLoaded', () => {
           await releaseLockById(targetFileId, res.data.token)
         } else if (res.data) {
           lockedBy = formatContentionLabel(res.data)
+          contendSameUser = Boolean(res.data.sameUserOtherTab)
         }
       } catch (err) {
         if (err?.response?.status === 423) {
           lockedBy = formatContentionLabel(err.response.data)
+          contendSameUser = Boolean(err.response.data?.sameUserOtherTab)
         }
       }
     } else if (httpStatus === 423) {
       lockedBy = formatContentionLabel(data)
+      contendSameUser = Boolean(data?.sameUserOtherTab)
     }
 
     if (pageHidden || activeFileId !== targetFileId || lockStateEpoch !== epochAtStart) {
       return
     }
     lockLost = true
+    lockLostSameUser = contendSameUser
     refreshModeUi()
     if (statusEl) {
       statusEl.textContent = lockedBy
@@ -749,10 +816,10 @@ document.addEventListener('DOMContentLoaded', () => {
   async function takeOverLock() {
     if (!canTakeOverLock || !activeFileId || takeOverInFlight) return
     if (
-      viewOnlyDirty &&
+      (viewOnlyDirty || isDirty) &&
       typeof window.confirm === 'function' &&
       !window.confirm(
-        'Taking over editing will reload the latest drawing from Nextcloud and discard unsaved changes made in View-only mode. Continue?'
+        'Taking over editing will reload the latest drawing from Nextcloud and discard unsaved changes in this tab. Continue?'
       )
     ) {
       return
@@ -770,6 +837,7 @@ document.addEventListener('DOMContentLoaded', () => {
         canTakeOverLock = false
         lockedBy = ''
         lockLost = false
+        lockLostSameUser = false
         effectiveReadOnly = false
         loaded = false
         isDirty = false
@@ -847,9 +915,11 @@ document.addEventListener('DOMContentLoaded', () => {
       if (res.data?.acquired && res.data?.token) {
         recordAcquiredLock(res.data)
         lockLost = false
+        lockLostSameUser = false
         startHeartbeat(res.data.heartbeatSeconds)
       } else {
         lockLost = true
+        lockLostSameUser = Boolean(res.data?.sameUserOtherTab)
         lockedBy = formatContentionLabel(res.data)
       }
     } catch {
@@ -893,14 +963,18 @@ document.addEventListener('DOMContentLoaded', () => {
         },
       })
       const etag = res.headers?.etag || null
-      if (!activeFileId) {
-        const meta = await fetchPropfindMeta(url)
-        if (meta.fileId) activeFileId = meta.fileId
+      const downloadedSize = res.data instanceof ArrayBuffer ? res.data.byteLength : null
+      const meta = await fetchPropfindMeta(url)
+      if (!activeFileId && meta.fileId) {
+        activeFileId = meta.fileId
       }
       initialDownloadFailed = false
       currentEtag = etag
-      currentSize = res.data instanceof ArrayBuffer ? res.data.byteLength : null
-      currentChecksums = null
+      currentSize = downloadedSize
+      currentChecksums =
+        meta.ok && (meta.size === null || downloadedSize === null || meta.size === downloadedSize)
+          ? meta.checksums
+          : null
       pendingOpenBuffer = res.data
       if (statusEl && !frameReady) {
         statusEl.textContent = 'Initializing CAD engine…'
@@ -941,6 +1015,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   async function putCopySafely(basePath, buffer, overrideExt = null) {
+    const sha = await computeSha256Hex(buffer)
     for (let attempt = 1; attempt <= 10; attempt++) {
       const copyPath = buildCopyPath(basePath, attempt, overrideExt)
       const copyUrl = `${davBase}/${encodeDavPath(copyPath)}`
@@ -949,11 +1024,12 @@ document.addEventListener('DOMContentLoaded', () => {
           headers: {
             'Content-Type': 'application/octet-stream',
             'If-None-Match': '*',
+            ...(sha ? { 'OC-Checksum': `SHA256:${sha}` } : {}),
           },
         })
         let etag = res.headers?.etag || null
         const meta = await fetchPropfindMeta(copyUrl)
-        if (!etag && meta.size === buffer.byteLength) {
+        if (!etag && meta.ok && meta.size === buffer.byteLength) {
           etag = meta.etag
         }
         return {
@@ -961,7 +1037,10 @@ document.addEventListener('DOMContentLoaded', () => {
           etag,
           fileId: meta.fileId,
           size: meta.size ?? buffer.byteLength,
-          checksums: meta.size === buffer.byteLength ? meta.checksums : null,
+          checksums:
+            meta.ok && meta.size === buffer.byteLength
+              ? meta.checksums || (sha ? `SHA256:${sha}` : null)
+              : null,
         }
       } catch (err) {
         if (err?.response?.status === 412 && attempt < 10) {
@@ -986,6 +1065,7 @@ document.addEventListener('DOMContentLoaded', () => {
     currentChecksums = checksums || null
     editingOriginalDwg = false
     lockLost = false
+    lockLostSameUser = false
     lockedBy = ''
     if (saveCopyCheck) saveCopyCheck.checked = false
 
@@ -1022,6 +1102,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!conflictModal || !conflictSaveCopyBtn || !conflictCancelBtn) {
       return Promise.resolve(false)
     }
+    const previousActive = document.activeElement || null
     if (conflictTitleEl) {
       conflictTitleEl.textContent =
         status === 423 ? 'File locked on server' : 'File modified on server'
@@ -1032,20 +1113,24 @@ document.addEventListener('DOMContentLoaded', () => {
           ? 'This drawing is currently locked on the server. Save your edits as a separate copy so nothing is overwritten.'
           : 'This drawing changed in Nextcloud since you opened it. Save your edits as a separate copy so nothing is overwritten.'
     }
+    setBackgroundInert(true)
     conflictModal.hidden = false
     conflictSaveCopyBtn.focus()
 
     return new Promise((resolve) => {
       const cleanup = (result) => {
         conflictModal.hidden = true
+        setBackgroundInert(false)
         conflictSaveCopyBtn.removeEventListener('click', onCopy)
         conflictCancelBtn.removeEventListener('click', onCancel)
         window.removeEventListener('keydown', onKeyDown)
+        previousActive?.focus?.()
         resolve(result)
       }
       const onCopy = () => cleanup(true)
       const onCancel = () => cleanup(false)
       const onKeyDown = (e) => {
+        trapModalTab(e, [conflictSaveCopyBtn, conflictCancelBtn])
         if (e.key === 'Escape') {
           e.preventDefault()
           cleanup(false)
@@ -1107,6 +1192,7 @@ document.addEventListener('DOMContentLoaded', () => {
       await lostHeartbeatInFlight
     }
     const crossFormatCopy = Boolean(saveFormat && saveFormat !== activeExt)
+    let lockVerified = true
     if (
       !crossFormatCopy &&
       !saveCopyCheck?.checked &&
@@ -1117,9 +1203,9 @@ document.addEventListener('DOMContentLoaded', () => {
       currentEtag &&
       currentSize !== null
     ) {
-      await verifyLockBeforePut()
+      lockVerified = await verifyLockBeforePut()
     }
-    const missingLock = !activeFileId || !lockToken
+    const missingLock = !activeFileId || !lockToken || !lockVerified
     const missingMeta = !currentEtag || currentSize === null
     const forceCopy =
       crossFormatCopy ||
@@ -1155,15 +1241,18 @@ document.addEventListener('DOMContentLoaded', () => {
       }
 
       const url = `${davBase}/${encodeDavPath(activeRelativePath)}`
+      const sha = await computeSha256Hex(buffer)
       const headers = {
         'Content-Type': 'application/octet-stream',
         'If-Match': currentEtag,
+        ...(sha ? { 'OC-Checksum': `SHA256:${sha}` } : {}),
       }
       try {
         const preMeta = await fetchPropfindMeta(url)
         if (
-          (preMeta.size !== null && preMeta.size !== currentSize) ||
-          (currentChecksums && preMeta.checksums && preMeta.checksums !== currentChecksums)
+          preMeta.ok &&
+          ((preMeta.size !== null && preMeta.size !== currentSize) ||
+            (currentChecksums && preMeta.checksums !== currentChecksums))
         ) {
           const conflictErr = new Error('File changed on server')
           conflictErr.response = { status: 412 }
@@ -1172,12 +1261,12 @@ document.addEventListener('DOMContentLoaded', () => {
         const res = await axios.put(url, buffer, { headers })
         if (res.headers?.etag) {
           currentEtag = res.headers.etag
-          currentChecksums = null
+          currentChecksums = sha ? `SHA256:${sha}` : null
         } else {
           const meta = await fetchPropfindMeta(url)
-          if (meta.size === buffer.byteLength) {
+          if (meta.ok && meta.size === buffer.byteLength) {
             currentEtag = meta.etag
-            currentChecksums = meta.checksums
+            currentChecksums = meta.checksums || (sha ? `SHA256:${sha}` : null)
           } else {
             currentEtag = null
             currentChecksums = null
@@ -1443,9 +1532,15 @@ document.addEventListener('DOMContentLoaded', () => {
   })
 
   let loadStarted = false
+  let onSizeModalKeyDown = null
   function startEditorLoad() {
     if (loadStarted) return
     loadStarted = true
+    if (onSizeModalKeyDown) {
+      window.removeEventListener('keydown', onSizeModalKeyDown)
+      onSizeModalKeyDown = null
+    }
+    setBackgroundInert(false)
     if (sizeModal) sizeModal.hidden = true
     if (
       frame &&
@@ -1470,8 +1565,13 @@ document.addEventListener('DOMContentLoaded', () => {
     if (statusEl) {
       statusEl.textContent = `Large drawing (${sizeLabel}) — confirmation required`
     }
+    setBackgroundInert(true)
     sizeModal.hidden = false
     sizeContinueBtn.focus()
+    onSizeModalKeyDown = (e) => {
+      trapModalTab(e, [sizeContinueBtn, sizeCancelLink])
+    }
+    window.addEventListener('keydown', onSizeModalKeyDown)
     sizeContinueBtn.addEventListener(
       'click',
       () => {

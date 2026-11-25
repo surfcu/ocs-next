@@ -274,6 +274,22 @@ function openNewDxfDialog(context, content) {
 
   backdrop.addEventListener('keydown', (event) => {
     event.stopPropagation()
+    if (event.key === 'Tab') {
+      const focusables = [input, cancelBtn, createBtn].filter((el) => el && !el.disabled)
+      if (focusables.length > 0) {
+        const first = focusables[0]
+        const last = focusables[focusables.length - 1]
+        if (event.shiftKey) {
+          if (document.activeElement === first || !focusables.includes(document.activeElement)) {
+            event.preventDefault()
+            last.focus?.()
+          }
+        } else if (document.activeElement === last || !focusables.includes(document.activeElement)) {
+          event.preventDefault()
+          first.focus?.()
+        }
+      }
+    }
     if (event.key === 'Escape' && !submitting) {
       event.preventDefault()
       closeDialog()

@@ -104,11 +104,26 @@ for dir in appinfo config css img lib public resources templates; do
   cp -R "$ROOT_DIR/$dir" "$STAGE_APP/$dir"
 done
 
+if [[ -f "$ROOT_DIR/public/wasm/LICENSE" ]]; then
+  cp -p "$ROOT_DIR/public/wasm/LICENSE" "$STAGE_APP/public/wasm/LICENSE"
+elif [[ -f "$ROOT_DIR/vendor/OpenCADStudio/LICENSE" ]]; then
+  cp -p "$ROOT_DIR/vendor/OpenCADStudio/LICENSE" "$STAGE_APP/public/wasm/LICENSE"
+else
+  echo "ERROR: Missing upstream GPL-3.0 LICENSE (checked public/wasm/LICENSE and vendor/OpenCADStudio/LICENSE)." >&2
+  exit 1
+fi
+
 rm -f \
   "$STAGE_APP/public/wasm/.gitkeep" \
   "$STAGE_APP/public/wasm/.ocs-build-profile" \
   "$STAGE_APP/public/wasm/.trunk-lock" \
-  "$STAGE_APP/public/wasm/fonts/generate.sh"
+  "$STAGE_APP/public/wasm/index.html" \
+  "$STAGE_APP/public/wasm/ocs-control.js" \
+  "$STAGE_APP/public/wasm/sw.js" \
+  "$STAGE_APP/public/wasm/app.webmanifest" \
+  "$STAGE_APP/public/wasm/fonts/generate.sh" \
+  "$STAGE_APP/public/wasm"/logo-*.svg \
+  "$STAGE_APP/public/wasm"/worker_pkg/*.d.ts
 
 mkdir -p "$STAGE_APP/js"
 for bundle in files-action.js editor-host.js frame-boot.js admin-settings.js; do
@@ -165,7 +180,9 @@ ARCHIVE_NAME="${APP_ID}-${APP_VERSION}.tar.gz"
 ARCHIVE_PATH="$DIST_DIR/$ARCHIVE_NAME"
 SHA_PATH="${ARCHIVE_PATH}.sha256"
 
-tar -C "$STAGE_PARENT" \
+GZIP=-n tar -C "$STAGE_PARENT" \
+  --sort=name \
+  --mtime='@0' \
   --owner=0 \
   --group=0 \
   --numeric-owner \
@@ -195,15 +212,24 @@ forbidden_prefixes = (
 forbidden_files = {
     f"{app_id}/public/wasm/.ocs-build-profile",
     f"{app_id}/public/wasm/.trunk-lock",
+    f"{app_id}/public/wasm/index.html",
+    f"{app_id}/public/wasm/ocs-control.js",
+    f"{app_id}/public/wasm/sw.js",
+    f"{app_id}/public/wasm/app.webmanifest",
     f"{app_id}/public/wasm/fonts/generate.sh",
 }
 
 stems = [s.strip() for s in raw_stems.split(",") if s.strip()]
 expected_ttfs = {f"{app_id}/public/wasm/fonts/{stem}.ttf" for stem in stems}
+js_bundle_re = re.compile(rf"^{re.escape(app_id)}/public/wasm/OpenCADStudio-[0-9a-f]+\.js$")
+wasm_bundle_re = re.compile(rf"^{re.escape(app_id)}/public/wasm/OpenCADStudio-[0-9a-f]+_bg\.wasm$")
+logo_hashed_re = re.compile(rf"^{re.escape(app_id)}/public/wasm/logo-[0-9a-f]+\.svg$")
 
 with tarfile.open(archive_path, "r:gz") as tf:
     names = tf.getnames()
     font_ttfs = set()
+    js_bundles = set()
+    wasm_bundles = set()
     manifest_data = None
     catalog_data = None
     for member in tf.getmembers():
@@ -212,6 +238,10 @@ with tarfile.open(archive_path, "r:gz") as tf:
         name = member.name
         if name.startswith(f"{app_id}/public/wasm/fonts/") and name.endswith(".ttf"):
             font_ttfs.add(name)
+        elif js_bundle_re.fullmatch(name):
+            js_bundles.add(name)
+        elif wasm_bundle_re.fullmatch(name):
+            wasm_bundles.add(name)
         elif name == f"{app_id}/public/wasm/asset-manifest.json":
             manifest_data = json.load(tf.extractfile(member))
         elif name == f"{app_id}/public/wasm/font-catalog.json":
@@ -222,7 +252,7 @@ for name in names:
         raise SystemExit(f"Archive entry outside {prefix}: {name}")
     if any(name == fp.rstrip('/') or name.startswith(fp) for fp in forbidden_prefixes):
         raise SystemExit(f"Forbidden dev path leaked into archive: {name}")
-    if name in forbidden_files or name.endswith(".map") or name.endswith(".gitkeep"):
+    if name in forbidden_files or name.endswith(".map") or name.endswith(".gitkeep") or name.endswith(".d.ts") or logo_hashed_re.fullmatch(name):
         raise SystemExit(f"Forbidden artifact leaked into archive: {name}")
 
 required_entries = {
@@ -237,6 +267,7 @@ required_entries = {
     f"{app_id}/js/files-action.js",
     f"{app_id}/js/frame-boot.js",
     f"{app_id}/public/wasm/.htaccess",
+    f"{app_id}/public/wasm/LICENSE",
     f"{app_id}/public/wasm/asset-manifest.json",
     f"{app_id}/public/wasm/font-catalog.json",
     f"{app_id}/public/wasm/fonts/OFL.txt",
@@ -254,6 +285,14 @@ if not isinstance(manifest_data, dict):
     raise SystemExit("Missing or invalid asset-manifest.json in archive")
 if manifest_data.get("releaseVariant") != "slim" or manifest_data.get("keepFonts") != ",".join(stems):
     raise SystemExit(f"Unexpected manifest metadata in archive: {manifest_data!r}")
+
+expected_js = {f"{app_id}/public/wasm/{manifest_data.get('js', '')}"}
+expected_wasm = {f"{app_id}/public/wasm/{manifest_data.get('wasm', '')}"}
+if js_bundles != expected_js or wasm_bundles != expected_wasm:
+    raise SystemExit(
+        f"Mismatched or duplicate WASM bundles in archive: js={sorted(js_bundles)} expected={sorted(expected_js)}; "
+        f"wasm={sorted(wasm_bundles)} expected={sorted(expected_wasm)}"
+    )
 
 if not isinstance(catalog_data, dict) or not isinstance(catalog_data.get("fonts"), dict):
     raise SystemExit("Missing or invalid font-catalog.json in archive")
