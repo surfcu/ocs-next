@@ -1,8 +1,8 @@
 <IfModule mod_alias.c>
-    RedirectMatch 404 "/public/wasm/(?:asset-manifest\.json|\.trunk-lock)$"
+    RedirectMatch 404 "/public/wasm/(?:asset-manifest\.json|font-catalog\.json|\.trunk-lock)$"
 </IfModule>
 <IfModule !mod_alias.c>
-    <FilesMatch "^(asset-manifest\.json|\.trunk-lock)$">
+    <FilesMatch "^(asset-manifest\.json|font-catalog\.json|\.trunk-lock)$">
         Require all denied
     </FilesMatch>
 </IfModule>

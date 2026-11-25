@@ -111,11 +111,11 @@ PY
 )"
 pass "asset-manifest.json valid (workerVersion=${WORKER_VER})"
 
-for pruned in index.html ocs-control.js sw.js app.webmanifest asset-manifest.json .trunk-lock; do
+for pruned in index.html ocs-control.js sw.js app.webmanifest asset-manifest.json font-catalog.json .trunk-lock; do
     code="$(curl -sS -o /dev/null -w '%{http_code}' "${BASE_URL}/custom_apps/opencadstudio/public/wasm/${pruned}")"
     [[ "${code}" == "404" ]] || fail "Pruned artifact ${pruned} returned ${code}, expected 404"
 done
-pass "Pruned standalone Trunk artifacts, .trunk-lock, and asset-manifest.json return 404"
+pass "Pruned standalone Trunk artifacts, .trunk-lock, asset-manifest.json, and font-catalog.json return 404"
 
 BAD_PERMS="$(find "${ROOT_DIR}/public/wasm" -perm /022)"
 [[ -z "${BAD_PERMS}" ]] || fail "Found group/world-writable paths in public/wasm: ${BAD_PERMS}"
@@ -128,7 +128,7 @@ for nc_asset in ocs-parse-worker.js worker_pkg/ocs_web_worker.js worker_pkg/ocs_
 done
 pass "Unhashed worker assets serve 200 with Cache-Control: no-cache"
 
-for nc_app_asset in js/files-action.js css/files-action.css; do
+for nc_app_asset in js/files-action.js css/files-action.css js/admin-settings.js css/admin-settings.css; do
     hdr="$(curl -sSI "${BASE_URL}/custom_apps/opencadstudio/${nc_app_asset}?v=cachecheck" | tr -d '\r')"
     grep -qi '^HTTP/.* 200' <<< "${hdr}" || fail "${nc_app_asset}?v=cachecheck did not return 200"
     grep -qi '^Cache-Control:.*no-cache' <<< "${hdr}" || fail "${nc_app_asset}?v=cachecheck missing Cache-Control: no-cache"
@@ -157,7 +157,8 @@ pass "/apps/files/ loads files-action.css and ${FILES_ACTION_SRC}"
 
 curl -sS -b "${ADMIN_JAR}" "${BASE_URL}/index.php/apps/opencadstudio/frame?embed=1" -o "${TMP_DIR}/frame.html"
 grep -q "data-worker-ver=\"${WORKER_VER}\"" "${TMP_DIR}/frame.html" || fail "/frame missing data-worker-ver=\"${WORKER_VER}\""
-pass "/frame exposes data-worker-ver=\"${WORKER_VER}\""
+grep -q 'data-font-url-template="' "${TMP_DIR}/frame.html" || fail "/frame missing data-font-url-template"
+pass "/frame exposes data-worker-ver=\"${WORKER_VER}\" and fontUrlTemplate"
 
 DXF_ID="$(get_file_id "${NC_USER}" "files/CAD/viewport_associations.dxf")"
 DWG_ID="$(get_file_id "${NC_USER}" "files/CAD/page-setups-metric.dwg")"
@@ -555,9 +556,182 @@ wait_for_warn_ssr "20971520" "${TMP_DIR}/edit_default.html"
 grep -q 'id="ocs-size-modal"[^>]*hidden' "${TMP_DIR}/edit_default.html" || fail "Expected #ocs-size-modal hidden under default threshold"
 pass "large_file_warn_bytes SSR config (string & integer) toggles warning gate and deferred iframe cleanly"
 
-echo "=== 8. Checking allowlisted release tarball packaging (scripts/package-release.sh) ==="
+echo "=== 8. Checking allowlisted slim release tarball packaging (scripts/package-release.sh) ==="
+rm -f "${ROOT_DIR}/dist/opencadstudio-"*-slim.tar.gz*
 "${ROOT_DIR}/scripts/package-release.sh" >/dev/null
-(cd "${ROOT_DIR}/dist" && sha256sum -c opencadstudio-0.2.0.tar.gz.sha256 >/dev/null && sha256sum -c opencadstudio-0.2.0-slim.tar.gz.sha256 >/dev/null)
-pass "Release tarballs dist/opencadstudio-0.2.0.tar.gz (full) and dist/opencadstudio-0.2.0-slim.tar.gz (slim) packaged and verified"
+(cd "${ROOT_DIR}/dist" && sha256sum -c opencadstudio-0.2.0.tar.gz.sha256 >/dev/null)
+pass "Release tarball dist/opencadstudio-0.2.0.tar.gz packaged and verified"
+
+echo "=== 9. Checking Admin Settings UI, SHA-256 font pack downloader, and IAppData font serving ==="
+MOCK_FONT_DIR="/tmp/ocs-mock-fonts-$$"
+ORIG_ALLOW_LOCAL="$(docker exec -u www-data "${CONTAINER_NAME}" php occ config:system:get allow_local_remote_servers 2>/dev/null || echo "__UNSET__")"
+cleanup_phase2() {
+    restore_warn_threshold
+    docker exec -u www-data "${CONTAINER_NAME}" php occ config:app:delete opencadstudio font_source_base_url >/dev/null 2>&1 || true
+    if [[ "${ORIG_ALLOW_LOCAL}" == "__UNSET__" || -z "${ORIG_ALLOW_LOCAL}" ]]; then
+        docker exec -u www-data "${CONTAINER_NAME}" php occ config:system:delete allow_local_remote_servers >/dev/null 2>&1 || true
+    elif [[ "${ORIG_ALLOW_LOCAL}" == "true" || "${ORIG_ALLOW_LOCAL}" == "1" ]]; then
+        docker exec -u www-data "${CONTAINER_NAME}" php occ config:system:set allow_local_remote_servers --value=true --type=boolean >/dev/null 2>&1 || true
+    else
+        docker exec -u www-data "${CONTAINER_NAME}" php occ config:system:set allow_local_remote_servers --value=false --type=boolean >/dev/null 2>&1 || true
+    fi
+    docker exec "${CONTAINER_NAME}" bash -lc "
+        if [[ -f '${MOCK_FONT_DIR}/server.pid' ]]; then
+            kill \$(cat '${MOCK_FONT_DIR}/server.pid') >/dev/null 2>&1 || true
+        fi
+        rm -rf '${MOCK_FONT_DIR}'
+    " >/dev/null 2>&1 || true
+    rm -rf "${TMP_DIR}"
+}
+trap 'cleanup_phase2' EXIT
+
+ADMIN_SETTINGS_CODE="$(curl -sS -b "${ADMIN_JAR}" -o "${TMP_DIR}/admin_settings.html" -w '%{http_code}' \
+    "${BASE_URL}/index.php/settings/admin/opencadstudio")"
+[[ "${ADMIN_SETTINGS_CODE}" == "200" ]] || fail "Admin settings page returned ${ADMIN_SETTINGS_CODE}"
+grep -q 'id="ocs-admin-settings"' "${TMP_DIR}/admin_settings.html" || fail "Admin settings HTML missing #ocs-admin-settings"
+grep -q 'opencadstudio/js/admin-settings\.js' "${TMP_DIR}/admin_settings.html" || fail "Admin settings HTML missing admin-settings.js"
+SETTINGS_TOKEN="$(extract_requesttoken "${TMP_DIR}/admin_settings.html")"
+pass "Admin settings page renders cleanly with #ocs-admin-settings"
+
+VIEWER_SETTINGS_CODE="$(curl -sS -b "${VIEWER_JAR}" -o /dev/null -w '%{http_code}' \
+    "${BASE_URL}/index.php/apps/opencadstudio/settings/fonts")"
+[[ "${VIEWER_SETTINGS_CODE}" == "403" ]] || fail "Expected 403 for non-admin settings/fonts, got ${VIEWER_SETTINGS_CODE}"
+pass "Non-admin access to /settings/fonts rejected with HTTP 403"
+
+ADMIN_LIST_CODE="$(curl -sS -b "${ADMIN_JAR}" -o "${TMP_DIR}/font_packs.json" -w '%{http_code}' \
+    "${BASE_URL}/index.php/apps/opencadstudio/settings/fonts")"
+[[ "${ADMIN_LIST_CODE}" == "200" ]] || fail "Admin GET /settings/fonts failed (${ADMIN_LIST_CODE})"
+python3 - "${TMP_DIR}/font_packs.json" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+bundled_files = sorted(f["file"] for f in data.get("bundled", []))
+assert bundled_files == ["greek.ttf", "latin.ttf"], bundled_files
+packs = data.get("packs", [])
+assert len(packs) == 10, len(packs)
+PY
+pass "Admin GET /settings/fonts reports bundled latin+greek and 10 optional packs"
+
+# Ensure cyrillic/arabic start clean if container was reused
+curl -sS -b "${ADMIN_JAR}" -X POST -H "requesttoken: ${SETTINGS_TOKEN}" \
+    "${BASE_URL}/index.php/apps/opencadstudio/settings/fonts/cyrillic/remove" >/dev/null 2>&1 || true
+curl -sS -b "${ADMIN_JAR}" -X POST -H "requesttoken: ${SETTINGS_TOKEN}" \
+    "${BASE_URL}/index.php/apps/opencadstudio/settings/fonts/arabic/remove" >/dev/null 2>&1 || true
+
+ANON_FONT_CODE="$(curl -sS -o /dev/null -w '%{http_code}' "${BASE_URL}/index.php/apps/opencadstudio/font/latin.ttf")"
+[[ "${ANON_FONT_CODE}" == "401" || "${ANON_FONT_CODE}" == "302" || "${ANON_FONT_CODE}" == "303" ]] || fail "Expected 401/302/303 for unauthenticated /font/latin.ttf, got ${ANON_FONT_CODE}"
+
+for stem in latin greek; do
+    curl -sS -D "${TMP_DIR}/font_${stem}.hdr" -b "${ADMIN_JAR}" \
+        "${BASE_URL}/index.php/apps/opencadstudio/font/${stem}.ttf" -o "${TMP_DIR}/font_${stem}.ttf"
+    FONT_HDR="$(tr -d '\r' < "${TMP_DIR}/font_${stem}.hdr")"
+    grep -qi '^HTTP/.* 200' <<< "${FONT_HDR}" || fail "Bundled font ${stem}.ttf did not return 200"
+    grep -qi '^Content-Type: font/ttf' <<< "${FONT_HDR}" || fail "Bundled font ${stem}.ttf missing Content-Type: font/ttf"
+    grep -qi '^Cache-Control:.*public, max-age=31536000, immutable' <<< "${FONT_HDR}" || fail "Bundled font ${stem}.ttf missing immutable Cache-Control"
+    FONT_ETAG="$(grep -i '^ETag:' "${TMP_DIR}/font_${stem}.hdr" | head -n 1 | cut -d':' -f2- | tr -d ' \r')"
+    [[ -n "${FONT_ETAG}" ]] || fail "Bundled font ${stem}.ttf missing ETag"
+    EXP_SHA="$(python3 - "${ROOT_DIR}/public/wasm/font-catalog.json" "${stem}" <<'PY'
+import json, sys
+print(json.load(open(sys.argv[1], encoding="utf-8"))["fonts"][sys.argv[2]]["sha256"])
+PY
+)"
+    ACT_SHA="$(sha256sum "${TMP_DIR}/font_${stem}.ttf" | awk '{print $1}')"
+    [[ "${ACT_SHA}" == "${EXP_SHA}" ]] || fail "Served ${stem}.ttf SHA-256 mismatch (${ACT_SHA} != ${EXP_SHA})"
+    NOT_MOD_CODE="$(curl -sS -b "${ADMIN_JAR}" -H "If-None-Match: ${FONT_ETAG}" -o /dev/null -w '%{http_code}' \
+        "${BASE_URL}/index.php/apps/opencadstudio/font/${stem}.ttf")"
+    [[ "${NOT_MOD_CODE}" == "304" ]] || fail "Expected 304 for ${stem}.ttf with If-None-Match ${FONT_ETAG}, got ${NOT_MOD_CODE}"
+done
+pass "Bundled latin.ttf and greek.ttf serve 200/304 with exact SHA-256 ETags"
+
+MISSING_FONT_CODE="$(curl -sS -D "${TMP_DIR}/missing_font.hdr" -b "${ADMIN_JAR}" -o /dev/null -w '%{http_code}' \
+    "${BASE_URL}/index.php/apps/opencadstudio/font/cyrillic.ttf")"
+[[ "${MISSING_FONT_CODE}" == "404" ]] || fail "Expected 404 for uninstalled cyrillic.ttf, got ${MISSING_FONT_CODE}"
+grep -qi '^Cache-Control:.*no-store' <<< "$(tr -d '\r' < "${TMP_DIR}/missing_font.hdr")" || fail "404 font response missing Cache-Control: no-store"
+
+TRAV_FONT_CODE="$(curl -sS -b "${ADMIN_JAR}" -o /dev/null -w '%{http_code}' \
+    "${BASE_URL}/index.php/apps/opencadstudio/font/..%2F..%2Fetc%2Fpasswd")"
+[[ "${TRAV_FONT_CODE}" == "404" || "${TRAV_FONT_CODE}" == "400" ]] || fail "Expected 404/400 for font traversal path, got ${TRAV_FONT_CODE}"
+pass "Uninstalled and invalid font requests return 404 with Cache-Control: no-store"
+
+# Stage mock upstream font server inside container: valid cyrillic.ttf + same-size corrupted arabic.ttf
+docker exec "${CONTAINER_NAME}" mkdir -p "${MOCK_FONT_DIR}"
+cat "${ROOT_DIR}/vendor/OpenCADStudio/web/fonts/cyrillic.ttf" | docker exec -i "${CONTAINER_NAME}" tee "${MOCK_FONT_DIR}/cyrillic.ttf" >/dev/null
+cat "${ROOT_DIR}/vendor/OpenCADStudio/web/fonts/arabic.ttf" | docker exec -i "${CONTAINER_NAME}" tee "${MOCK_FONT_DIR}/arabic.ttf" >/dev/null
+docker exec "${CONTAINER_NAME}" php -r '
+    $p = $argv[1] . "/arabic.ttf";
+    $data = file_get_contents($p);
+    // Flip a byte after the header so size and TTF magic match, forcing a SHA-256 mismatch
+    $pos = strlen($data) - 10;
+    $data[$pos] = chr(ord($data[$pos]) ^ 0xFF);
+    file_put_contents($p, $data);
+' "${MOCK_FONT_DIR}"
+docker exec -d "${CONTAINER_NAME}" bash -lc "php -S 127.0.0.1:18089 -t '${MOCK_FONT_DIR}' >/dev/null 2>&1 & echo \$! > '${MOCK_FONT_DIR}/server.pid'"
+for _ in $(seq 1 20); do
+    if docker exec "${CONTAINER_NAME}" curl -fsS "http://127.0.0.1:18089/cyrillic.ttf" -o /dev/null 2>/dev/null; then
+        break
+    fi
+    sleep 0.25
+done
+docker exec "${CONTAINER_NAME}" curl -fsS "http://127.0.0.1:18089/cyrillic.ttf" -o /dev/null || fail "Mock font HTTP server did not become ready"
+
+docker exec -u www-data "${CONTAINER_NAME}" php occ config:system:set allow_local_remote_servers --value=true --type=boolean >/dev/null
+
+BAD_CFG_CODE="$(curl -sS -b "${ADMIN_JAR}" -X POST -H 'Content-Type: application/json' -H "requesttoken: ${SETTINGS_TOKEN}" \
+    -d '{"largeFileWarnMib":"20","fontSourceBaseUrl":"ftp://example.com/fonts/"}' \
+    -o /dev/null -w '%{http_code}' "${BASE_URL}/index.php/apps/opencadstudio/settings/config")"
+[[ "${BAD_CFG_CODE}" == "400" ]] || fail "Expected 400 for ftp:// fontSourceBaseUrl, got ${BAD_CFG_CODE}"
+
+SAVE_CFG_CODE="$(curl -sS -b "${ADMIN_JAR}" -X POST -H 'Content-Type: application/json' -H "requesttoken: ${SETTINGS_TOKEN}" \
+    -d '{"largeFileWarnMib":"20","fontSourceBaseUrl":"http://127.0.0.1:18089/"}' \
+    -o "${TMP_DIR}/save_cfg.json" -w '%{http_code}' "${BASE_URL}/index.php/apps/opencadstudio/settings/config")"
+[[ "${SAVE_CFG_CODE}" == "200" ]] || fail "Admin POST /settings/config failed (${SAVE_CFG_CODE}): $(cat "${TMP_DIR}/save_cfg.json")"
+
+VIEWER_INSTALL_CODE="$(curl -sS -b "${VIEWER_JAR}" -X POST -H 'Content-Type: application/json' -H "requesttoken: ${VIEWER_TOKEN}" \
+    -d '{}' -o /dev/null -w '%{http_code}' "${BASE_URL}/index.php/apps/opencadstudio/settings/fonts/cyrillic/install")"
+[[ "${VIEWER_INSTALL_CODE}" == "403" ]] || fail "Expected 403 for non-admin pack install, got ${VIEWER_INSTALL_CODE}"
+
+NOCSRF_INSTALL_CODE="$(curl -sS -b "${ADMIN_JAR}" -X POST -H 'Content-Type: application/json' \
+    -d '{}' -o /dev/null -w '%{http_code}' "${BASE_URL}/index.php/apps/opencadstudio/settings/fonts/cyrillic/install")"
+[[ "${NOCSRF_INSTALL_CODE}" != "200" ]] || fail "Expected CSRF rejection for install without requesttoken"
+
+CORRUPT_CODE="$(curl -sS -b "${ADMIN_JAR}" -X POST -H 'Content-Type: application/json' -H "requesttoken: ${SETTINGS_TOKEN}" \
+    -d '{}' -o "${TMP_DIR}/corrupt_install.json" -w '%{http_code}' "${BASE_URL}/index.php/apps/opencadstudio/settings/fonts/arabic/install")"
+[[ "${CORRUPT_CODE}" == "422" ]] || fail "Expected 422 for corrupted arabic.ttf, got ${CORRUPT_CODE}: $(cat "${TMP_DIR}/corrupt_install.json")"
+[[ "$(json_field "$(cat "${TMP_DIR}/corrupt_install.json")" "errorCode")" == "sha256_mismatch" ]] || fail "Expected sha256_mismatch errorCode, got: $(cat "${TMP_DIR}/corrupt_install.json")"
+AFTER_CORRUPT_FONT="$(curl -sS -b "${ADMIN_JAR}" -o /dev/null -w '%{http_code}' "${BASE_URL}/index.php/apps/opencadstudio/font/arabic.ttf")"
+[[ "${AFTER_CORRUPT_FONT}" == "404" ]] || fail "Corrupted arabic.ttf was persisted into appdata (HTTP ${AFTER_CORRUPT_FONT})"
+pass "Corrupted same-size font rejected with 422 (sha256_mismatch) and never saved to appdata"
+
+CYR_INSTALL_CODE="$(curl -sS -b "${ADMIN_JAR}" -X POST -H 'Content-Type: application/json' -H "requesttoken: ${SETTINGS_TOKEN}" \
+    -d '{}' -o "${TMP_DIR}/cyr_install.json" -w '%{http_code}' "${BASE_URL}/index.php/apps/opencadstudio/settings/fonts/cyrillic/install")"
+[[ "${CYR_INSTALL_CODE}" == "200" ]] || fail "Valid cyrillic pack install failed (${CYR_INSTALL_CODE}): $(cat "${TMP_DIR}/cyr_install.json")"
+[[ "$(json_field "$(cat "${TMP_DIR}/cyr_install.json")" "summary.installedPackCount")" == "1" ]] || fail "Expected installedPackCount=1: $(cat "${TMP_DIR}/cyr_install.json")"
+
+curl -sS -D "${TMP_DIR}/cyr_served.hdr" -b "${ADMIN_JAR}" \
+    "${BASE_URL}/index.php/apps/opencadstudio/font/cyrillic.ttf" -o "${TMP_DIR}/cyr_served.ttf"
+CYR_HDR="$(tr -d '\r' < "${TMP_DIR}/cyr_served.hdr")"
+grep -qi '^HTTP/.* 200' <<< "${CYR_HDR}" || fail "Installed appdata cyrillic.ttf did not return 200"
+grep -qi '^Content-Type: font/ttf' <<< "${CYR_HDR}" || fail "Installed appdata cyrillic.ttf missing Content-Type: font/ttf"
+CYR_EXP_SHA="$(python3 - "${ROOT_DIR}/public/wasm/font-catalog.json" <<'PY'
+import json, sys
+print(json.load(open(sys.argv[1], encoding="utf-8"))["fonts"]["cyrillic"]["sha256"])
+PY
+)"
+CYR_ACT_SHA="$(sha256sum "${TMP_DIR}/cyr_served.ttf" | awk '{print $1}')"
+[[ "${CYR_ACT_SHA}" == "${CYR_EXP_SHA}" ]] || fail "Appdata cyrillic.ttf SHA-256 mismatch (${CYR_ACT_SHA} != ${CYR_EXP_SHA})"
+CYR_ETAG="$(grep -i '^ETag:' "${TMP_DIR}/cyr_served.hdr" | head -n 1 | cut -d':' -f2- | tr -d ' \r')"
+CYR_304="$(curl -sS -b "${ADMIN_JAR}" -H "If-None-Match: ${CYR_ETAG}" -o /dev/null -w '%{http_code}' \
+    "${BASE_URL}/index.php/apps/opencadstudio/font/cyrillic.ttf")"
+[[ "${CYR_304}" == "304" ]] || fail "Expected 304 for appdata cyrillic.ttf If-None-Match, got ${CYR_304}"
+pass "Verified cyrillic pack installs into IAppData and serves 200/304 with exact SHA-256"
+
+CYR_REM_CODE="$(curl -sS -b "${ADMIN_JAR}" -X POST -H 'Content-Type: application/json' -H "requesttoken: ${SETTINGS_TOKEN}" \
+    -d '{}' -o "${TMP_DIR}/cyr_remove.json" -w '%{http_code}' "${BASE_URL}/index.php/apps/opencadstudio/settings/fonts/cyrillic/remove")"
+[[ "${CYR_REM_CODE}" == "200" ]] || fail "Cyrillic pack removal failed (${CYR_REM_CODE})"
+[[ "$(json_field "$(cat "${TMP_DIR}/cyr_remove.json")" "summary.installedPackCount")" == "0" ]] || fail "Expected installedPackCount=0 after remove"
+AFTER_REM_CODE="$(curl -sS -D "${TMP_DIR}/after_rem.hdr" -b "${ADMIN_JAR}" -o /dev/null -w '%{http_code}' \
+    "${BASE_URL}/index.php/apps/opencadstudio/font/cyrillic.ttf")"
+[[ "${AFTER_REM_CODE}" == "404" ]] || fail "Expected 404 after removing cyrillic pack, got ${AFTER_REM_CODE}"
+grep -qi '^Cache-Control:.*no-store' <<< "$(tr -d '\r' < "${TMP_DIR}/after_rem.hdr")" || fail "404 after removal missing Cache-Control: no-store"
+pass "Removed cyrillic pack from IAppData and confirmed 404 Cache-Control: no-store"
 
 echo "ALL PHASE 2 CLI CHECKS PASSED"

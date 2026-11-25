@@ -14,6 +14,10 @@
     <dependencies>
         <nextcloud min-version="31" max-version="35" />
     </dependencies>
+    <settings>
+        <admin>OCA\OpenCadStudio\Settings\Admin</admin>
+        <admin-section>OCA\OpenCadStudio\Settings\AdminSection</admin-section>
+    </settings>
     <repair-steps>
         <install>
             <step>OCA\OpenCadStudio\Migration\RegisterMimeTypes</step>

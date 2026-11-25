@@ -17,7 +17,7 @@ OCS_FORCE_FETCH="${OCS_FORCE_FETCH:-0}"
 OCS_FORCE_BUILD="${OCS_FORCE_BUILD:-0}"
 OCS_OPT_LEVEL="${OCS_OPT_LEVEL:-${OCS_ROOT_OPT_LEVEL:-s}}"
 OCS_LTO="${OCS_LTO:-thin}"
-OCS_KEEP_FONTS="${OCS_KEEP_FONTS:-all}"
+OCS_KEEP_FONTS="${OCS_KEEP_FONTS:-latin,greek}"
 
 INSTALL_APP=0
 for arg in "$@"; do
@@ -35,7 +35,7 @@ for arg in "$@"; do
             ;;
         *)
             echo "Unknown option: $arg" >&2
-            echo "Usage: $0 [--install-app] [--force-build] [--opt-level=s|z|3] [--lto=thin|fat|off] [--keep-fonts=all|latin,greek]" >&2
+            echo "Usage: $0 [--install-app] [--force-build] [--opt-level=s|z|3] [--lto=thin|fat|off] [--keep-fonts=latin,greek|all]" >&2
             exit 1
             ;;
     esac
@@ -384,6 +384,47 @@ for font_file in sorted(fonts_dir.glob("*.ttf")):
 print(f"Pruned web fonts in {fonts_dir}: kept {kept} ({', '.join(sorted(keep_files))}), removed {removed}")
 PY
     fi
+
+    python3 - "${VENDOR_DIR}/web/fonts" "${APP_WASM_DIR}" "${OCS_REF}" "${OCS_COMMIT}" <<'PY'
+import hashlib
+import json
+import pathlib
+import sys
+
+upstream_fonts = pathlib.Path(sys.argv[1])
+app_wasm = pathlib.Path(sys.argv[2])
+ocs_ref = sys.argv[3]
+ocs_commit = sys.argv[4]
+
+if not upstream_fonts.is_dir():
+    sys.exit(f"Missing upstream fonts directory: {upstream_fonts}")
+
+ttfs = sorted(upstream_fonts.glob("*.ttf"))
+if len(ttfs) < 14:
+    sys.exit(f"Expected at least 14 upstream .ttf fonts in {upstream_fonts}, found {len(ttfs)}")
+
+fonts = {}
+for ttf in ttfs:
+    data = ttf.read_bytes()
+    stem = ttf.stem
+    fonts[stem] = {
+        "file": ttf.name,
+        "size": len(data),
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "bundled": (app_wasm / "fonts" / ttf.name).is_file(),
+    }
+
+catalog = {
+    "schemaVersion": 1,
+    "ocsRef": ocs_ref,
+    "ocsCommit": ocs_commit,
+    "defaultBaseUrl": f"https://raw.githubusercontent.com/HakanSeven12/OpenCADStudio/{ocs_commit}/web/fonts/",
+    "fonts": fonts,
+}
+out_path = app_wasm / "font-catalog.json"
+out_path.write_text(json.dumps(catalog, indent=2) + "\n", encoding="utf-8")
+print(f"Wrote {out_path} ({len(fonts)} fonts, commit={ocs_commit[:12]})")
+PY
 
     chmod -R u=rwX,go=rX "${APP_WASM_DIR}"
     echo "Installed web bundle into Nextcloud app asset folder: ${APP_WASM_DIR}"

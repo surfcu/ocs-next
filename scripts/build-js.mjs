@@ -27,6 +27,13 @@ const targets = [
     format: 'es',
     emptyOutDir: false,
   },
+  {
+    name: 'admin-settings',
+    globalName: 'OcsAdminSettings',
+    entry: resolve(rootDir, 'src/admin-settings.js'),
+    format: 'iife',
+    emptyOutDir: false,
+  },
 ]
 
 function buildConfigFor(target) {

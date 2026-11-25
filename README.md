@@ -85,16 +85,13 @@ Then open `http://localhost:8080/host.html`, pick a local `.dxf` or `.dwg`, push
    npm install
    npm run build
    ```
-3. Package clean release archives (excluding `vendor/`, `node_modules/`, `scripts/`, `spike/`, and `tests/`) and extract the chosen variant into Nextcloud's `custom_apps/` directory:
+3. Package the slim release archive (excluding `vendor/`, `node_modules/`, `scripts/`, `spike/`, and `tests/`, and bundling `latin.ttf` + `greek.ttf`) and extract it into Nextcloud's `custom_apps/` directory:
    ```bash
    make dist
-   # Full release (all 14 Noto script fonts including CJK/Arabic/Cyrillic/etc.):
    tar -xzf dist/opencadstudio-0.2.0.tar.gz -C /path/to/nextcloud/custom_apps/
-   # Or slim release (Latin + Greek fonts only, smaller archive for Western/Turkish/Greek deployments):
-   # tar -xzf dist/opencadstudio-0.2.0-slim.tar.gz -C /path/to/nextcloud/custom_apps/
    php occ app:enable opencadstudio
    ```
-   Both variants ship the same `opt-level = "s"` + `lto = "thin"` WASM engine and extract cleanly to `custom_apps/opencadstudio/`. You can also build a single variant with `make dist-full` or `make dist-slim`.
+   To support drawings or UI locales with CJK, Cyrillic, Arabic, Hebrew, Devanagari, Thai, Lao, Armenian, or Georgian scripts, open **Administration → Open CAD Studio** in Nextcloud and download optional SHA-256-verified font packs into Nextcloud `appdata` on demand.
    *(Mounting or symlinking the raw git working tree directly into `custom_apps/opencadstudio` is intended **only** for local development containers via `./scripts/dev-nextcloud.sh`, never production servers.)*
 4. If `.dwg`/`.dxf` MIME types are unmapped in Nextcloud (missing from `mimetypemapping.dist.json`), merge [`config/mimetypemapping.sample.json`](config/mimetypemapping.sample.json) into Nextcloud's `config/mimetypemapping.json` and refresh MIME mappings:
    ```bash
@@ -104,11 +101,11 @@ Then open `http://localhost:8080/host.html`, pick a local `.dxf` or `.dwg`, push
    For local Nextcloud Docker testing (`OCS_NC_IMAGE=nextcloud:31-apache` through `nextcloud:35-apache`), run `./scripts/dev-nextcloud.sh up` (and `./scripts/verify-phase2.sh` to run the full integration suite, or `./scripts/dev-nextcloud.sh down` to clean up).
 
 ### Nginx Configuration
-Because [public/wasm/.htaccess](file:///home/surfcu/ocs-next/public/wasm/.htaccess) and repo-root [.htaccess](file:///home/surfcu/ocs-next/.htaccess) only apply to Apache, Nextcloud deployments behind **Nginx** must serve `.wasm` with `application/wasm`, compress static payloads, mark content-hashed `OpenCADStudio-*` bundles `immutable`, keep unhashed parser workers and app shell `js/`/`css/` assets `no-cache`, and block direct HTTP access to `asset-manifest.json`:
+Because [public/wasm/.htaccess](file:///home/surfcu/ocs-next/public/wasm/.htaccess) and repo-root [.htaccess](file:///home/surfcu/ocs-next/.htaccess) only apply to Apache, Nextcloud deployments behind **Nginx** must serve `.wasm` with `application/wasm`, compress static payloads, mark content-hashed `OpenCADStudio-*` bundles `immutable`, keep unhashed parser workers and app shell `js/`/`css/` assets `no-cache`, and block direct HTTP access to `asset-manifest.json` and `font-catalog.json`:
 
 ```nginx
 # Adjust the location prefix if Open CAD Studio lives in apps/ instead of custom_apps/
-location ~ ^/(?:custom_apps|apps)/opencadstudio/public/wasm/asset-manifest\.json$ {
+location ~ ^/(?:custom_apps|apps)/opencadstudio/public/wasm/(?:asset-manifest|font-catalog)\.json$ {
     deny all;
     return 404;
 }

@@ -278,6 +278,7 @@ async function runTestAFrameBootWorkerUrl() {
       wasmBg: `/custom_apps/opencadstudio/public/wasm/${manifest.wasm}`,
       workerVer: manifest.workerVersion,
       metaUrlTemplate: '/index.php/apps/opencadstudio/meta/__OCS_META__',
+      fontUrlTemplate: '/index.php/apps/opencadstudio/font/__OCS_FONT__',
     },
   })
   const loadingEl = makeElement('loading')
@@ -375,7 +376,17 @@ async function runTestAFrameBootWorkerUrl() {
     fetchUrls.includes('/index.php/apps/opencadstudio/meta/locale-labels.json'),
     `Expected meta URL rewrite in fetchUrls, got: ${fetchUrls.join(', ')}`
   )
-  pass(`Test A: js/frame-boot.js rewrites string & URL ocs-parse-worker.js with ?b=${manifest.workerVersion} and rewrites meta JSON`)
+  await fakeWin.fetch('fonts/latin.ttf')
+  await fakeWin.fetch('fonts/japanese.ttf')
+  assert(
+    fetchUrls.includes('/index.php/apps/opencadstudio/font/latin.ttf'),
+    `Expected latin font URL rewrite in fetchUrls, got: ${fetchUrls.join(', ')}`
+  )
+  assert(
+    fetchUrls.includes('/index.php/apps/opencadstudio/font/japanese.ttf'),
+    `Expected japanese font URL rewrite in fetchUrls, got: ${fetchUrls.join(', ')}`
+  )
+  pass(`Test A: js/frame-boot.js rewrites string & URL ocs-parse-worker.js with ?b=${manifest.workerVersion} and rewrites meta JSON & fonts`)
 }
 
 async function runTestB0FilesActionRegistration(adminToken) {

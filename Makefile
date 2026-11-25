@@ -1,4 +1,4 @@
-.PHONY: build dist dist-full dist-slim clean-dist
+.PHONY: build dist clean-dist
 
 NODE ?= node
 
@@ -8,12 +8,6 @@ build:
 
 dist:
 	./scripts/package-release.sh
-
-dist-full:
-	./scripts/package-release.sh --variant=full
-
-dist-slim:
-	./scripts/package-release.sh --variant=slim
 
 clean-dist:
 	rm -rf ./dist

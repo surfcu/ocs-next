@@ -31,7 +31,7 @@ function postError(code, message) {
   postToParent('ocs:error', { code, message })
 }
 
-function installAssetShims(wasmBaseUrl, metaUrlTemplate, workerVer) {
+function installAssetShims(wasmBaseUrl, metaUrlTemplate, fontUrlTemplate, workerVer) {
   const NativeWorker = window.Worker
   if (typeof NativeWorker === 'function') {
     window.Worker = class OcsPatchedWorker extends NativeWorker {
@@ -74,6 +74,10 @@ function installAssetShims(wasmBaseUrl, metaUrlTemplate, workerVer) {
       return metaUrlTemplate.replace('__OCS_META__', encodeURIComponent(baseName))
     }
     if (clean.startsWith('fonts/')) {
+      const fontName = baseName.slice('fonts/'.length)
+      if (fontUrlTemplate && /^[a-z0-9_]+\.ttf$/i.test(fontName)) {
+        return fontUrlTemplate.replace('__OCS_FONT__', encodeURIComponent(fontName))
+      }
       return new URL(clean, wasmBaseUrl).toString()
     }
     return input
@@ -237,7 +241,7 @@ async function fetchWasmWithProgress(nativeFetch, wasmBgUrl) {
 
 async function boot() {
   if (!body) return
-  const { bundleMissing, wasmBase, wasmJs, wasmBg, metaUrlTemplate, workerVer } = body.dataset
+  const { bundleMissing, wasmBase, wasmJs, wasmBg, metaUrlTemplate, fontUrlTemplate, workerVer } = body.dataset
 
   if (bundleMissing === '1' || !wasmBase || !wasmJs || !wasmBg) {
     postError(
@@ -273,7 +277,12 @@ async function boot() {
   gl = null
 
   const wasmBaseUrl = new URL(wasmBase, window.location.origin)
-  const nativeFetch = installAssetShims(wasmBaseUrl, metaUrlTemplate || '', workerVer || '')
+  const nativeFetch = installAssetShims(
+    wasmBaseUrl,
+    metaUrlTemplate || '',
+    fontUrlTemplate || '',
+    workerVer || ''
+  )
   localizeSplash()
   observeCanvasAndDiag()
 

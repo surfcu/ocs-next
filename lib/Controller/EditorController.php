@@ -5,14 +5,18 @@ declare(strict_types=1);
 namespace OCA\OpenCadStudio\Controller;
 
 use OCA\OpenCadStudio\AppInfo\Application;
+use OCA\OpenCadStudio\Service\FontPackService;
 use OCA\OpenCadStudio\Service\LockService;
 use OCP\AppFramework\Controller;
 use OCP\AppFramework\Http;
 use OCP\AppFramework\Http\Attribute\NoAdminRequired;
 use OCP\AppFramework\Http\Attribute\NoCSRFRequired;
 use OCP\AppFramework\Http\ContentSecurityPolicy;
+use OCP\AppFramework\Http\DataDisplayResponse;
 use OCP\AppFramework\Http\EmptyContentSecurityPolicy;
 use OCP\AppFramework\Http\JSONResponse;
+use OCP\AppFramework\Http\Response;
+use OCP\AppFramework\Http\StreamResponse;
 use OCP\AppFramework\Http\TemplateResponse;
 use OCP\Constants;
 use OCP\Files\AlreadyExistsException;
@@ -51,6 +55,7 @@ class EditorController extends Controller {
         private IUserSession $userSession,
         private IURLGenerator $urlGenerator,
         private LockService $lockService,
+        private FontPackService $fontPackService,
         private IAppConfig $appConfig,
         private ILockingProvider $lockingProvider,
         private LoggerInterface $logger,
@@ -413,6 +418,10 @@ class EditorController extends Controller {
                     Application::APP_ID . '.editor.meta',
                     ['name' => '__OCS_META__']
                 ),
+                'fontUrlTemplate' => $this->urlGenerator->linkToRoute(
+                    Application::APP_ID . '.editor.font',
+                    ['name' => '__OCS_FONT__']
+                ),
             ],
             TemplateResponse::RENDER_AS_BLANK
         );
@@ -462,6 +471,77 @@ class EditorController extends Controller {
         }
 
         return new JSONResponse($decoded);
+    }
+
+    /**
+     * Serve bundled or admin-installed appdata Noto script fonts by catalog allowlist.
+     */
+    #[NoAdminRequired]
+    #[NoCSRFRequired]
+    public function font(string $name): Response {
+        if ($this->userSession->getUser() === null) {
+            return new DataDisplayResponse('', Http::STATUS_UNAUTHORIZED, [
+                'Cache-Control' => 'no-store',
+            ]);
+        }
+
+        $resolved = $this->fontPackService->resolveFontForServing($name);
+        if ($resolved === null) {
+            return new DataDisplayResponse('', Http::STATUS_NOT_FOUND, [
+                'Cache-Control' => 'no-store',
+            ]);
+        }
+
+        $etag = '"' . $resolved['sha256'] . '"';
+        $ifNoneMatch = trim($this->request->getHeader('If-None-Match'));
+        if ($ifNoneMatch !== '') {
+            $candidates = array_map('trim', explode(',', $ifNoneMatch));
+            foreach ($candidates as $candidate) {
+                if ($candidate === '*' || $candidate === $etag || $candidate === ('W/' . $etag)) {
+                    return new DataDisplayResponse('', Http::STATUS_NOT_MODIFIED, [
+                        'ETag' => $etag,
+                        'Cache-Control' => 'public, max-age=31536000, immutable',
+                    ]);
+                }
+            }
+        }
+
+        $headers = [
+            'Content-Type' => 'font/ttf',
+            'Content-Length' => (string)$resolved['size'],
+            'ETag' => $etag,
+            'Cache-Control' => 'public, max-age=31536000, immutable',
+            'X-Content-Type-Options' => 'nosniff',
+        ];
+
+        if ($resolved['source'] === 'bundled' && isset($resolved['path'])) {
+            return new StreamResponse($resolved['path'], Http::STATUS_OK, $headers);
+        }
+
+        if (isset($resolved['file'])) {
+            try {
+                $stream = $resolved['file']->read();
+            } catch (\Throwable $e) {
+                $this->logger->error('Failed to read font file from appdata', [
+                    'app' => Application::APP_ID,
+                    'file' => $name,
+                    'exception' => $e,
+                ]);
+                return new DataDisplayResponse('', Http::STATUS_INTERNAL_SERVER_ERROR, [
+                    'Cache-Control' => 'no-store',
+                ]);
+            }
+            if (!is_resource($stream)) {
+                return new DataDisplayResponse('', Http::STATUS_INTERNAL_SERVER_ERROR, [
+                    'Cache-Control' => 'no-store',
+                ]);
+            }
+            return new StreamResponse($stream, Http::STATUS_OK, $headers);
+        }
+
+        return new DataDisplayResponse('', Http::STATUS_NOT_FOUND, [
+            'Cache-Control' => 'no-store',
+        ]);
     }
 
     /**
