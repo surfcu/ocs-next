@@ -157,8 +157,8 @@ async function main() {
     const prefixHex = Buffer.from(encoded.slice(0, 6)).toString('hex')
     assert.equal(
       prefixHex,
-      '050000000000',
-      `${fn}: expected strict protocol v5 Ok prefix 050000000000, got ${prefixHex}`
+      '070000000000',
+      `${fn}: expected strict protocol v7 Ok prefix 070000000000, got ${prefixHex}`
     )
     console.log(`PASS: worker strict parse ${fn} (${bytes.byteLength} B -> ${encoded.byteLength} B bincode)`)
   }

@@ -379,10 +379,10 @@ for (const c of cases) {
     const bytes = await readFile(join(outDir, fn))
     const encoded = mod.parse_document(fn, bytes, false, '', () => {})
     const prefixHex = Buffer.from(encoded.slice(0, 6)).toString('hex')
-    assert.equal(prefixHex, '050000000000', `${fn}: expected v5 Ok prefix, got ${prefixHex}`)
+    assert.equal(prefixHex, '070000000000', `${fn}: expected v7 Ok prefix, got ${prefixHex}`)
   }
 }
-console.log(`PASS: WASM worker strictly re-parsed ${cases.length * 2} round-tripped DWG outputs (v5 Ok)`)
+console.log(`PASS: WASM worker strictly re-parsed ${cases.length * 2} round-tripped DWG outputs (v7 Ok)`)
 NODE
 
 echo "=== Stage C: Auditing all OCS-saved DWGs via ODAFileConverter (Audit=1), ezdxf, and dwgread ==="

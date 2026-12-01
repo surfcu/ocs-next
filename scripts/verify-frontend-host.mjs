@@ -1059,7 +1059,7 @@ async function runTestBNewDxfAndWasmWorker(adminClient, adminToken) {
     )
     const prefixHex = Buffer.from(encoded.slice(0, 16)).toString('hex')
     assert(stages.includes('serialize document'), `Unexpected worker stages: ${stages.join(', ')}`)
-    assert.equal(prefixHex, '05000000000008000000000100000000', `Unexpected bincode prefix: ${prefixHex}`)
+    assert.equal(prefixHex, '07000000000008000000000100000000', `Unexpected bincode prefix: ${prefixHex}`)
     pass(
       `Test B: New DXF dialog (default, Cancel, validation, 409) created ${testNewDir}/site-layout.dxf (${dxfBytes.byteLength} B), parsed cleanly by ocs_web_worker.js`
     )

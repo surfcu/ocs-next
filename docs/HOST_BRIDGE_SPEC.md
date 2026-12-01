@@ -54,12 +54,15 @@ Every message is a plain object carrying `source: 'opencadstudio-host'` (parent 
 | `wasm_init_failed` | `frame-boot.js` | Failed to fetch or instantiate the WASM module |
 | `gpu_init_failed` | `frame-boot.js` | `wgpu`/WebGL2 surface/adapter/shader failure or WASM panic during boot |
 | `open_failed` | `host_bridge` / `update` | Parser or worker failed to open the supplied drawing bytes |
+| `file_too_large` | `host_bridge` | Host `ocs:open` payload exceeded `MAX_HOST_OPEN_BYTES` (`256 MiB`) |
+| `invalid_open` | `host_bridge` | Host `ocs:open` `buffer` was neither an `ArrayBuffer` nor a `Uint8Array` |
+| `queue_full` | `host_bridge` | Inbound host command queue reached `MAX_HOST_QUEUE` (`32`) |
 | `read_only` | `host_bridge` / `file.rs` | Save attempted while `read_only` is `true` |
 | `save_failed` | `file.rs` | Serialization worker failed to encode `.dwg`/`.dxf` bytes |
 | `host_save_failed` | `host_bridge` / `file.rs` | Host acknowledged `ocs:saved` with `ok: false` |
 
 ### Deferred `v1.1` Extension (Evaluated): Sibling Asset Resolution (`ocs:fetch-relative`)
-- **Evaluation Finding:** Upstream `HakanSeven12/OpenCADStudio` (`v2026.46`) already ships `wasm32` in-session byte registries (`src/io/xref.rs` `register_source` capped at `SOURCE_CAP = 6`, `src/io/plot_style.rs` `register_session_table` + 8 built-in `.ctb` tables, `src/io/font_repo.rs` + bundled stroke/Noto fonts) populated via browser drag-and-drop / file picker.
+- **Evaluation Finding:** `surfcu/OpenCADStudio` (`6373177bb`, fork of `HakanSeven12/OpenCADStudio` `v2026.46+`) already ships `wasm32` in-session byte registries (`crates/ocs_io/src/io/xref.rs` `register_source` capped at `SOURCE_CAP = 6`, `crates/ocs_model/src/catalog/plot_style.rs` `register_session_table` + 8 built-in `.ctb` tables, `crates/ocs_model/src/text/font_repo.rs` + bundled stroke/Noto fonts) populated via browser drag-and-drop / file picker.
 - **Proposed Protocol (if real-drawing dogfooding demonstrates manual drag-and-drop friction):**
   - **Iframe → Host:** `{ type: 'ocs:fetch-relative', requestId: string, name: string, kind: 'xref' | 'shx' | 'ctb' | 'image' }`
   - **Host → Iframe:** `{ type: 'ocs:relative-resource', requestId: string, ok: boolean, name?: string, buffer?: ArrayBuffer, error?: string }` *(with `buffer` transferred in `postMessage` transfer list on success)*
@@ -67,7 +70,7 @@ Every message is a plain object carrying `source: 'opencadstudio-host'` (parent 
   - Accept bare sibling filenames **only** (`name` must match the open drawing's folder; reject `/`, `\`, `..`, NUL bytes, and control characters to prevent path traversal).
   - Enforce a cumulative session byte ceiling aligned with `large_file_warn_bytes` and `ocs_web_worker` WASM heap limits so multi-XREF loads cannot OOM low-RAM browser tabs.
   - Disable `ocs:fetch-relative` entirely on single-file public share links (fail closed with `{ ok: false }`).
-- **Decision:** Deferred out of `v1` (`?embed=1` remains zero-patch upstream in `v2026.46`); any future `ocs:fetch-relative` work should land upstream in `HakanSeven12/OpenCADStudio` first rather than re-forking `patches/`.
+- **Decision:** Deferred out of `v1` (`?embed=1` remains zero-patch on `surfcu/OpenCADStudio@6373177bb`); any future `ocs:fetch-relative` work should land in the engine repository first rather than re-forking `patches/`.
 
 ---
 
@@ -82,9 +85,9 @@ When `embed=1` is active inside Open CAD Studio:
 
 ## 4. Upstream Reference Architecture (`HakanSeven12/OpenCADStudio` `v2026.46+`, PR `#3025`)
 
-Upstream Open CAD Studio already polls web queues every 50 ms via `Message::PollWebControl` in `src/app/view/mod.rs` and `src/app/update/mod.rs`. The `?embed=1` patch plugs cleanly into that existing architecture:
+Upstream Open CAD Studio already polls web queues every 50 ms via `Message::PollWebControl` in `src/app/view/mod.rs` and `src/app/update/mod.rs`. The `?embed=1` bridge plugs cleanly into that existing architecture:
 
-1. `src/io/host_bridge.rs` installs a `window` `"message"` listener (verifying `ev.origin()`, `ev.source == window.parent`, and `data.source == "opencadstudio-host"`), enqueues `HostCommand::{Open, RequestSave, SaveAck}` into a `Mutex<VecDeque<HostCommand>>`, tracks in-flight `PendingSave` snapshots keyed by monotonic `saveId`, and provides `emit_loaded`, `emit_dirty`, `emit_error`, and `emit_save`.
-2. `src/app/mod.rs` (`boot_web()` / `run_web()`), `src/app/recent.rs`, `src/io/web_drop.rs`, `src/app/update/mod.rs`, `src/app/update/dialog.rs`, and `src/app/update/file.rs` suppress startup modals, `?file=` deep-links, OPFS `web_recent`/`web_autosave` access, `navigator.storage.persist()`, and `localStorage` `web_session` persistence in `?embed=1` mode, disable `ocsControl` unless `?automation=1` is set, and call `host_bridge::install()`.
+1. `crates/ocs_io/src/io/host_bridge.rs` installs a `window` `"message"` listener (verifying `ev.origin()`, `ev.source == window.parent`, `data.source == "opencadstudio-host"`, `MAX_HOST_OPEN_BYTES`, and `MAX_HOST_QUEUE`), sanitizes inbound filenames, enqueues `HostCommand::{Open, RequestSave, SaveAck}` into a bounded `Mutex<VecDeque<HostCommand>>`, tracks in-flight `PendingSave` snapshots keyed by monotonic `saveId`, and provides `emit_loaded`, `emit_dirty`, `emit_error`, and `emit_save`.
+2. `src/app/mod.rs` (`boot_web()` / `run_web()`), `src/app/recent.rs`, `crates/ocs_io/src/io/web_drop.rs`, `src/app/update/mod.rs`, `src/app/update/dialog.rs`, and `src/app/update/file.rs` suppress startup modals, `?file=` deep-links, OPFS `web_recent`/`web_autosave` access, `navigator.storage.persist()`, and `localStorage` `web_session` persistence in `?embed=1` mode, disable `ocsControl` unless `?automation=1` is set, and call `host_bridge::install()`.
 3. `src/app/update/file.rs` (`poll_embed_bridge()`) drains commands from `Message::PollWebControl`, replaces prior non-start tabs on `Open`, routes `.dwg`/`.dxf` saves in `on_web_save_serialized` through `host_bridge::emit_save` (leaving non-CAD exports on `download_bytes`), and verifies `saveId` + snapshot epochs on `SaveAck` before updating `tab.current_path`, clearing `tab.dirty`, and emitting `Saved: {filename}`.
-4. `src/sys.rs` forwards `set_unsaved_changes_warning` to `host_bridge::emit_dirty`.
+4. `crates/ocs_io/src/io/host_bridge.rs` (`report_unsaved_changes`) forwards unsaved-changes state to `host_bridge::emit_dirty` in `?embed=1` mode and `crates/ocs_base/src/sys.rs` otherwise.

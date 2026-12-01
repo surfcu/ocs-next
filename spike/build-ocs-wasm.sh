@@ -10,10 +10,11 @@ PATCH_DIR="${ROOT_DIR}/patches"
 SPIKE_DIST="${ROOT_DIR}/spike/dist"
 APP_WASM_DIR="${ROOT_DIR}/public/wasm"
 
-OCS_REPO="${OCS_REPO:-https://github.com/HakanSeven12/OpenCADStudio.git}"
-# Pin this to a concrete release tag or commit SHA during Phase 0!
-OCS_REF="${OCS_REF:-v2026.46}"
-OCS_EXPECTED_COMMIT="${OCS_EXPECTED_COMMIT:-8b4d27046040b27eb07d3faed7b7472bd7bdaea9}"
+OCS_REPO="${OCS_REPO:-https://github.com/surfcu/OpenCADStudio.git}"
+# Pin this to a concrete release tag or commit SHA!
+DEFAULT_OCS_REF="6373177bb22c460ad73211db601412006b17edfc"
+OCS_REF="${OCS_REF:-${DEFAULT_OCS_REF}}"
+OCS_EXPECTED_COMMIT="${OCS_EXPECTED_COMMIT:-6373177bb22c460ad73211db601412006b17edfc}"
 OCS_FORCE_FETCH="${OCS_FORCE_FETCH:-0}"
 OCS_FORCE_BUILD="${OCS_FORCE_BUILD:-0}"
 OCS_OPT_LEVEL="${OCS_OPT_LEVEL:-${OCS_ROOT_OPT_LEVEL:-s}}"
@@ -70,7 +71,7 @@ if [[ "${OCS_FORCE_BUILD}" != "1" ]] \
     ACTUAL_PROFILE="$(tr '\n' ' ' < "${TRUNK_OUT}/.ocs-build-profile" | sed 's/ $//')"
     HEAD_COMMIT="$(git -C "${VENDOR_DIR}" rev-parse --verify HEAD 2>/dev/null || true)"
     TARGET_COMMIT="$(git -C "${VENDOR_DIR}" rev-parse --verify "${OCS_REF}^{commit}" 2>/dev/null || true)"
-    if [[ "${OCS_REF}" == "v2026.46" && -n "${OCS_EXPECTED_COMMIT}" && "${TARGET_COMMIT}" != "${OCS_EXPECTED_COMMIT}" ]]; then
+    if [[ "${OCS_REF}" == "${DEFAULT_OCS_REF}" && -n "${OCS_EXPECTED_COMMIT}" && "${TARGET_COMMIT}" != "${OCS_EXPECTED_COMMIT}" ]]; then
         echo "Error: OCS_REF '${OCS_REF}' resolved to '${TARGET_COMMIT}', expected '${OCS_EXPECTED_COMMIT}'." >&2
         exit 1
     fi
@@ -112,15 +113,21 @@ if (( REUSE_EXISTING == 0 )); then
         git clone "${OCS_REPO}" "${VENDOR_DIR}"
     fi
 
+    CURRENT_ORIGIN="$(git -C "${VENDOR_DIR}" remote get-url origin 2>/dev/null || true)"
+    if [[ "${CURRENT_ORIGIN}" != "${OCS_REPO}" ]]; then
+        echo "Updating vendor/OpenCADStudio origin URL to ${OCS_REPO}..."
+        git -C "${VENDOR_DIR}" remote set-url origin "${OCS_REPO}"
+    fi
+
     echo "Checking out OpenCADStudio ref '${OCS_REF}'..."
     if [[ "${OCS_FORCE_FETCH}" == "1" ]] || ! git -C "${VENDOR_DIR}" rev-parse --verify "${OCS_REF}^{commit}" >/dev/null 2>&1; then
-        git -C "${VENDOR_DIR}" fetch --tags origin
+        git -C "${VENDOR_DIR}" fetch --tags origin main
     fi
     git -C "${VENDOR_DIR}" reset --hard
     git -C "${VENDOR_DIR}" clean -fd
     git -C "${VENDOR_DIR}" checkout --force "${OCS_REF}"
     CHECKED_COMMIT="$(git -C "${VENDOR_DIR}" rev-parse --verify HEAD)"
-    if [[ "${OCS_REF}" == "v2026.46" && -n "${OCS_EXPECTED_COMMIT}" && "${CHECKED_COMMIT}" != "${OCS_EXPECTED_COMMIT}" ]]; then
+    if [[ "${OCS_REF}" == "${DEFAULT_OCS_REF}" && -n "${OCS_EXPECTED_COMMIT}" && "${CHECKED_COMMIT}" != "${OCS_EXPECTED_COMMIT}" ]]; then
         echo "Error: Checked-out OCS_REF '${OCS_REF}' is commit '${CHECKED_COMMIT}', expected '${OCS_EXPECTED_COMMIT}'." >&2
         exit 1
     fi
@@ -303,7 +310,7 @@ if (( INSTALL_APP == 1 )); then
     cp -a "${TRUNK_OUT}/." "${APP_WASM_DIR}/"
 
     OCS_COMMIT="$(git -C "${VENDOR_DIR}" rev-parse HEAD 2>/dev/null || echo unknown)"
-    python3 - "${TRUNK_OUT}" "${APP_WASM_DIR}" "${OCS_REF}" "${OCS_COMMIT}" "${WORKER_VERSION}" "${OCS_OPT_LEVEL}" "${OCS_LTO}" "${OCS_KEEP_FONTS}" <<'PY'
+    python3 - "${TRUNK_OUT}" "${APP_WASM_DIR}" "${OCS_REPO}" "${OCS_REF}" "${OCS_COMMIT}" "${WORKER_VERSION}" "${OCS_OPT_LEVEL}" "${OCS_LTO}" "${OCS_KEEP_FONTS}" <<'PY'
 import json
 import pathlib
 import re
@@ -311,12 +318,13 @@ import sys
 
 trunk_out = pathlib.Path(sys.argv[1])
 app_wasm = pathlib.Path(sys.argv[2])
-ocs_ref = sys.argv[3]
-ocs_commit = sys.argv[4]
-worker_version = sys.argv[5]
-opt_level = sys.argv[6]
-lto = sys.argv[7]
-keep_fonts = sys.argv[8]
+ocs_repo = sys.argv[3]
+ocs_ref = sys.argv[4]
+ocs_commit = sys.argv[5]
+worker_version = sys.argv[6]
+opt_level = sys.argv[7]
+lto = sys.argv[8]
+keep_fonts = sys.argv[9]
 
 index_html = (trunk_out / "index.html").read_text(encoding="utf-8")
 js_match = re.search(r"from\s+['\"]\.\/(OpenCADStudio-[0-9a-f]+\.js)['\"]", index_html)
@@ -344,6 +352,7 @@ manifest = {
     "js": js_name,
     "wasm": wasm_name,
     "workerVersion": worker_version,
+    "ocsRepo": ocs_repo,
     "ocsRef": ocs_ref,
     "ocsCommit": ocs_commit,
     "optLevel": opt_level,
@@ -360,6 +369,8 @@ PY
         "${APP_WASM_DIR}/.trunk-lock" \
         "${APP_WASM_DIR}/.ocs-build-profile" \
         "${APP_WASM_DIR}/index.html" \
+        "${APP_WASM_DIR}/app-boot.js" \
+        "${APP_WASM_DIR}/analytics.js" \
         "${APP_WASM_DIR}/ocs-control.js" \
         "${APP_WASM_DIR}/sw.js" \
         "${APP_WASM_DIR}/app.webmanifest" \
@@ -398,16 +409,23 @@ print(f"Pruned web fonts in {fonts_dir}: kept {kept} ({', '.join(sorted(keep_fil
 PY
     fi
 
-    python3 - "${VENDOR_DIR}/web/fonts" "${APP_WASM_DIR}" "${OCS_REF}" "${OCS_COMMIT}" <<'PY'
+    python3 - "${VENDOR_DIR}/web/fonts" "${APP_WASM_DIR}" "${OCS_REF}" "${OCS_COMMIT}" "${OCS_REPO}" <<'PY'
 import hashlib
 import json
 import pathlib
+import re
 import sys
 
 upstream_fonts = pathlib.Path(sys.argv[1])
 app_wasm = pathlib.Path(sys.argv[2])
 ocs_ref = sys.argv[3]
 ocs_commit = sys.argv[4]
+ocs_repo = sys.argv[5]
+
+slug_m = re.search(r"github\.com[:/]([^/\s]+/[^/\s]+?)(?:\.git)?/?$", ocs_repo)
+if not slug_m:
+    sys.exit(f"Could not derive GitHub owner/repo slug from OCS_REPO: {ocs_repo!r}")
+repo_slug = slug_m.group(1)
 
 if not upstream_fonts.is_dir():
     sys.exit(f"Missing upstream fonts directory: {upstream_fonts}")
@@ -429,14 +447,15 @@ for ttf in ttfs:
 
 catalog = {
     "schemaVersion": 1,
+    "ocsRepo": ocs_repo,
     "ocsRef": ocs_ref,
     "ocsCommit": ocs_commit,
-    "defaultBaseUrl": f"https://raw.githubusercontent.com/HakanSeven12/OpenCADStudio/{ocs_commit}/web/fonts/",
+    "defaultBaseUrl": f"https://raw.githubusercontent.com/{repo_slug}/{ocs_commit}/web/fonts/",
     "fonts": fonts,
 }
 out_path = app_wasm / "font-catalog.json"
 out_path.write_text(json.dumps(catalog, indent=2) + "\n", encoding="utf-8")
-print(f"Wrote {out_path} ({len(fonts)} fonts, commit={ocs_commit[:12]})")
+print(f"Wrote {out_path} ({len(fonts)} fonts, repo={repo_slug}, commit={ocs_commit[:12]})")
 PY
 
     chmod -R u=rwX,go=rX "${APP_WASM_DIR}"

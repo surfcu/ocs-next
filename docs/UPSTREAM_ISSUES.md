@@ -69,8 +69,7 @@ Verified in `vendor/OpenCADStudio/src/modules/draw/modify/explode.rs` (`v2026.46
 
 ---
 
-### Temporary Build Backport on `v2026.46` (`proj4wkt` `wasm32` Link Fix)
+### Temporary Build Backport on `v2026.46` (`proj4wkt` `wasm32` Link Fix — Retired)
 
-- **Upstream Fix Commit:** [`23617c62a62c1aea17c6755e28738f0cd6e9c95c`](https://github.com/HakanSeven12/OpenCADStudio/commit/23617c62a62c1aea17c6755e28738f0cd6e9c95c) (*"Web: keep proj4wkt native-only so the wasm app links"*, landed on `main` 32 minutes after `v2026.46` was tagged).
-- **Patch Location:** [0001-upstream-proj4wkt-native-only.patch](file:///home/surfcu/ocs-next/patches/0001-upstream-proj4wkt-native-only.patch) (`89` lines, zero `?embed=1` changes).
-- **Disposition:** Verbatim cherry-pick of upstream `Cargo.toml` + `src/io/crs.rs` so `v2026.46` links cleanly to `wasm32-unknown-unknown` without colliding on `proj4wkt`'s `main` export; drop on the next `OCS_REF` bump (`v2026.47+`) via [RELEASE_BUMP_RUNBOOK.md](file:///home/surfcu/ocs-next/docs/RELEASE_BUMP_RUNBOOK.md).
+- **Upstream Fix Commit:** [`23617c62a62c1aea17c6755e28738f0cd6e9c95c`](https://github.com/HakanSeven12/OpenCADStudio/commit/23617c62a62c1aea17c6755e28738f0cd6e9c95c) (*"Web: keep proj4wkt native-only so the wasm app links"*, landed on `main` 32 minutes after `v2026.46` was tagged and shipped in `v2026.47+`).
+- **Status:** **Retired.** `patches/0001-upstream-proj4wkt-native-only.patch` was removed upon rebasing `OCS_REF` to `8c104d8371653f6609aadbfbd4bc41c4e39f7fcc` (`0` active patches in `patches/`).

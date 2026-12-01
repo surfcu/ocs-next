@@ -111,7 +111,7 @@ PY
 )"
 pass "asset-manifest.json valid (workerVersion=${WORKER_VER})"
 
-for pruned in index.html ocs-control.js sw.js app.webmanifest asset-manifest.json font-catalog.json .trunk-lock; do
+for pruned in index.html app-boot.js analytics.js ocs-control.js sw.js app.webmanifest asset-manifest.json font-catalog.json .trunk-lock; do
     code="$(curl -sS -o /dev/null -w '%{http_code}' "${BASE_URL}/custom_apps/opencadstudio/public/wasm/${pruned}")"
     [[ "${code}" == "404" ]] || fail "Pruned artifact ${pruned} returned ${code}, expected 404"
 done

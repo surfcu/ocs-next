@@ -118,6 +118,8 @@ rm -f \
   "$STAGE_APP/public/wasm/.ocs-build-profile" \
   "$STAGE_APP/public/wasm/.trunk-lock" \
   "$STAGE_APP/public/wasm/index.html" \
+  "$STAGE_APP/public/wasm/app-boot.js" \
+  "$STAGE_APP/public/wasm/analytics.js" \
   "$STAGE_APP/public/wasm/ocs-control.js" \
   "$STAGE_APP/public/wasm/sw.js" \
   "$STAGE_APP/public/wasm/app.webmanifest" \
@@ -213,6 +215,8 @@ forbidden_files = {
     f"{app_id}/public/wasm/.ocs-build-profile",
     f"{app_id}/public/wasm/.trunk-lock",
     f"{app_id}/public/wasm/index.html",
+    f"{app_id}/public/wasm/app-boot.js",
+    f"{app_id}/public/wasm/analytics.js",
     f"{app_id}/public/wasm/ocs-control.js",
     f"{app_id}/public/wasm/sw.js",
     f"{app_id}/public/wasm/app.webmanifest",

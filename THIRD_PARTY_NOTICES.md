@@ -3,13 +3,30 @@
 - **Nextcloud App Integration (`ocs-next`):** [github.com/surfcu/ocs-next](https://github.com/surfcu/ocs-next) (`AGPL-3.0-or-later`, see [LICENSE](LICENSE))
 
 ## 1. Open CAD Studio WebAssembly Engine (`public/wasm/`)
-- **Upstream Project:** [HakanSeven12/OpenCADStudio](https://github.com/HakanSeven12/OpenCADStudio)
-- **License:** GNU General Public License v3.0 (`GPL-3.0`, compatible with `AGPL-3.0-or-later` under GPLv3 §13 / AGPLv3 §13; verbatim license text bundled at [public/wasm/LICENSE](public/wasm/LICENSE))
-- **Pinned Upstream Release (`OCS_REF`):** `v2026.46` (`8b4d27046040b27eb07d3faed7b7472bd7bdaea9`, recorded in `public/wasm/asset-manifest.json`)
-- **Applied Integration Patch:** None for the `?embed=1` host bridge ([HakanSeven12/OpenCADStudio#3025](https://github.com/HakanSeven12/OpenCADStudio/pull/3025) merged in `v2026.46`); `patches/0001-upstream-proj4wkt-native-only.patch` backports upstream commit [`23617c62a6`](https://github.com/HakanSeven12/OpenCADStudio/commit/23617c62a62c1aea17c6755e28738f0cd6e9c95c) to fix `v2026.46` `wasm32` linking.
+- **Source Repository (`OCS_REPO`):** [surfcu/OpenCADStudio](https://github.com/surfcu/OpenCADStudio) (fork of [HakanSeven12/OpenCADStudio](https://github.com/HakanSeven12/OpenCADStudio))
+- **License:** GNU General Public License v3.0 or later (`GPL-3.0-or-later`, compatible with `AGPL-3.0-or-later` under GPLv3 §13 / AGPLv3 §13; verbatim GPLv3 license text bundled at [public/wasm/LICENSE](public/wasm/LICENSE))
+- **Pinned Commit (`OCS_REF`):** `6373177bb22c460ad73211db601412006b17edfc` (`surfcu/OpenCADStudio` `main`, recorded in `public/wasm/asset-manifest.json`)
+- **Applied Integration Patch:** None (`0` local patches — both the `?embed=1` host bridge from [HakanSeven12/OpenCADStudio#3025](https://github.com/HakanSeven12/OpenCADStudio/pull/3025) and the `proj4wkt` `wasm32` link fix [`23617c62a6`](https://github.com/HakanSeven12/OpenCADStudio/commit/23617c62a62c1aea17c6755e28738f0cd6e9c95c) are merged)
+
+### Upstream Apache-2.0 Attribution (`solidcore` / `step-export`)
+The bundled `OpenCADStudio` WebAssembly engine incorporates `solidcore` and `step-export` (`Apache-2.0`). Per Apache License, Version 2.0 §4(d), the upstream `NOTICE` (`crates/step-export/NOTICE`) is reproduced below:
+
+> solidcore  
+> Copyright (c) 2026 The solidcore contributors
+>
+> This product is a Rust port (a derivative work) of the SMLib and SM_API components of USD BRep, `https://github.com/NVIDIA-Omniverse/usd-brep` (v1.0.1, commit `3fd5b95`), licensed under the Apache License, Version 2.0.
+>
+> The upstream work carries the following notice:
+>
+> `USD BRep is Copyright (c) 2020-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved. NVIDIA-authored portions of this product are licensed under the Apache License, Version 2.0, except where otherwise noted.`
+>
+> The upstream SMLib and SM_API source files carry the SPDX header:
+>
+> `SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.`  
+> `SPDX-License-Identifier: Apache-2.0`
 
 ### Obtaining Complete Corresponding Source & Rebuilding
-The prebuilt WebAssembly and worker assets under `public/wasm/` are compiled directly from the upstream `HakanSeven12/OpenCADStudio` Rust workspace at the exact commit recorded in `public/wasm/asset-manifest.json`, with only `patches/` applied via `./spike/build-ocs-wasm.sh --install-app` in the [`ocs-next`](https://github.com/surfcu/ocs-next) source repository:
+The prebuilt WebAssembly and worker assets under `public/wasm/` are compiled directly from the `surfcu/OpenCADStudio` Rust workspace (fork of `HakanSeven12/OpenCADStudio`) at the exact commit recorded in `public/wasm/asset-manifest.json`, with only `patches/` applied via `./spike/build-ocs-wasm.sh --install-app` in the [`ocs-next`](https://github.com/surfcu/ocs-next) source repository:
 
 ```bash
 git clone https://github.com/surfcu/ocs-next.git
@@ -17,7 +34,7 @@ cd ocs-next
 ./spike/build-ocs-wasm.sh --force-build --install-app
 ```
 
-When redistributing binary archives (`opencadstudio-<version>.tar.gz`), ensure recipients have access to both the `ocs-next` source repository (`https://github.com/surfcu/ocs-next`, containing `spike/build-ocs-wasm.sh` and `patches/`) and the corresponding `HakanSeven12/OpenCADStudio` upstream source commit (`8b4d27046040b27eb07d3faed7b7472bd7bdaea9`) in accordance with GPLv3 §6 and AGPLv3 §13. Written source requests may also be filed at `https://github.com/surfcu/ocs-next/issues`.
+When redistributing binary archives (`opencadstudio-<version>.tar.gz`), ensure recipients have access to both the `ocs-next` source repository (`https://github.com/surfcu/ocs-next`, containing `spike/build-ocs-wasm.sh` and `patches/`) and the corresponding `surfcu/OpenCADStudio` source commit (`https://github.com/surfcu/OpenCADStudio/commit/6373177bb22c460ad73211db601412006b17edfc`) in accordance with GPLv3 §6 and AGPLv3 §13. Written source requests may also be filed at `https://github.com/surfcu/ocs-next/issues`.
 
 ---
 

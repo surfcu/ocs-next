@@ -132,8 +132,8 @@ async function profileCase(caseIndex, wasmModule, { label, fileName, bytes, enti
   const prefixHex = Buffer.from(encoded.slice(0, 6)).toString('hex')
   assert.equal(
     prefixHex,
-    '050000000000',
-    `${label}: expected strict protocol v5 Ok prefix 050000000000, got ${prefixHex}`
+    '070000000000',
+    `${label}: expected strict protocol v7 Ok prefix 070000000000, got ${prefixHex}`
   )
 
   const wasmMemAfterBytes = wasmOut.memory.buffer.byteLength

@@ -123,3 +123,40 @@ Verified in [editor-host.js](file:///home/surfcu/ocs-next/src/editor-host.js) an
   - **Live Nextcloud 35 (`nextcloud:35-apache`, Nextcloud `35.0.3.2`):** `./scripts/verify-phase2.sh` exited `0` (`ALL PHASE 1 CLI CHECKS PASSED`, `Test B0`, `ALL FRONTEND HOST LIVE INTEGRATION TESTS PASSED`, `ALL DIMENSION BLOCK & FIXTURE CHECKS PASSED`, `ALL PHASE 2 CLI CHECKS PASSED`).
   - **Live Nextcloud 31 (`nextcloud:31-apache`, Nextcloud `31.0.14.1`):** `./scripts/verify-phase2.sh` exited `0` (`ALL PHASE 1 CLI CHECKS PASSED`, `Test B0`, `ALL FRONTEND HOST LIVE INTEGRATION TESTS PASSED`, `ALL DIMENSION BLOCK & FIXTURE CHECKS PASSED`, `ALL PHASE 2 CLI CHECKS PASSED`).
   - **Release Archive (`make dist`):** Packaged `dist/opencadstudio-0.2.0.tar.gz` (`62M`, SHA-256 `fd766b0996f19c3c8120a956cd84e50b63804c71c714aeab2d79384dc7ff5f42`), verified with `sha256sum -c` and confirmed `opencadstudio/js/files-action.js` includes `_nc_files_scope` without trailing `sourceMappingURL`.
+
+---
+
+## 9. Upstream Rebase to `main` `8c104d837` (Post-`v2026.48`, Zero Patches, Protocol `v7`) (2026-11-30)
+
+- **Engine Rebase (`v2026.46` -> `8c104d8371653f6609aadbfbd4bc41c4e39f7fcc`):**
+  - Pinned `DEFAULT_OCS_REF` and `OCS_EXPECTED_COMMIT` to `8c104d8371653f6609aadbfbd4bc41c4e39f7fcc` (`OpenCADStudio-31c7b11d1602c432.js` `195,961` B, `OpenCADStudio-c04fc0233e318b2c_bg.wasm` `136,200,320` B / `129.89 MiB`, `ocs_web_worker_bg.wasm` `14,238,106` B / `13.58 MiB`, `workerVersion: 9a48d23a23dc`, `optLevel: "s"`, `lto: "thin"`, `keepFonts: "latin,greek"`).
+  - Retired `patches/0001-upstream-proj4wkt-native-only.patch` (`patches/` now carries **zero** local patches; `8c104d837` includes `v2026.48`, post-tag `wasm32` fixes `a36e89782` and `e41b4e886`, 40-char dependency rev pins `dae2dfdf3`, and PRs `#3801`/`#3804`).
+  - Updated worker wire-protocol assertions (`scripts/verify-dim-blocks.mjs`, `scripts/profile-large-dxf.mjs`, `scripts/verify-dwg-audit.sh`, `scripts/verify-frontend-host.mjs`) from `PROTOCOL_VERSION = 5` (`050000000000`) to `PROTOCOL_VERSION = 7` (`070000000000`; `blank.dxf` 16-byte prefix `07000000000008000000000100000000`).
+  - Reproduced the Apache-2.0 `solidcore` / NVIDIA `USD BRep` `NOTICE` attribution in [THIRD_PARTY_NOTICES.md](file:///home/surfcu/ocs-next/THIRD_PARTY_NOTICES.md).
+- **Offline Worker, Profiler & `.dwg` Audit Gates (`8c104d837`):**
+  - `node scripts/verify-dim-blocks.mjs`: `5/5` fixtures passed (`v7 Ok`).
+  - `node scripts/profile-large-dxf.mjs`: `synthetic:20MiB` improved to `1,050.2 ms` (`6.44 -> 224.19 MiB (+217.75 MiB)`), `synthetic:50MiB` improved to `2,694.5 ms` (`6.44 -> 515.88 MiB (+509.44 MiB)`).
+  - `./scripts/verify-dwg-audit.sh`: **`22/22` passed** strict `v7` `ocs_web_worker` re-parse, `ODAFileConverter v27.10.0.0` (`Audit=1`, `0` `.err` files), and `ezdxf 1.4.5` (`0` audit errors, `0` recover fixes) across `R14`–`2018` clean and `+1 LINE` edited outputs (see [ROUNDTRIP_LOG.md §2](file:///home/surfcu/ocs-next/docs/ROUNDTRIP_LOG.md)).
+- **Deterministic Slim Release Archive (`./scripts/package-release.sh`):**
+  - Packaged `dist/opencadstudio-0.2.0.tar.gz` (`49,926,549` B / `47.61 MiB`, deterministic SHA-256 `7ccbb44cd1007e692d1fe9da0004dddf6e8da1abaeb209232c3b19447cebacfa`, verified byte-identical across consecutive builds).
+- **Dual-Version Live Nextcloud Verification (`./scripts/verify-phase2.sh`):**
+  - **Nextcloud 31 (`nextcloud:31-apache`):** Exited `0` (`ALL PHASE 1 CLI CHECKS PASSED`, `ALL FRONTEND HOST LIVE INTEGRATION TESTS PASSED`, `ALL DIMENSION BLOCK & FIXTURE CHECKS PASSED`, `ALL PHASE 2 CLI CHECKS PASSED`).
+  - **Nextcloud 35 (`nextcloud:35-apache`):** Exited `0` (`ALL PHASE 1 CLI CHECKS PASSED`, `ALL FRONTEND HOST LIVE INTEGRATION TESTS PASSED`, `ALL DIMENSION BLOCK & FIXTURE CHECKS PASSED`, `ALL PHASE 2 CLI CHECKS PASSED`).
+
+---
+
+## 10. Switch to Fork `surfcu/OpenCADStudio` (`6373177bb`, Zero Patches, Protocol `v7`) (2026-12-01)
+
+- **Engine Source & Pin (`HakanSeven12/OpenCADStudio@8c104d837` -> `surfcu/OpenCADStudio@6373177bb22c460ad73211db601412006b17edfc`):**
+  - Updated `OCS_REPO` in [build-ocs-wasm.sh](file:///home/surfcu/ocs-next/spike/build-ocs-wasm.sh) to `https://github.com/surfcu/OpenCADStudio.git` with automatic `origin` remote sync, fork-derived `font-catalog.json` `defaultBaseUrl` (`https://raw.githubusercontent.com/surfcu/OpenCADStudio/6373177bb22c460ad73211db601412006b17edfc/web/fonts/`), and `ocsRepo` recorded in `asset-manifest.json`.
+  - Built clean upstream fork (`OpenCADStudio-927a193a9809b42a.js` `196,302` B, `OpenCADStudio-35bfc0446f331b60_bg.wasm` `136,601,352` B / `130.27 MiB`, `ocs_web_worker_bg.wasm` `14,263,417` B / `13.60 MiB`, `workerVersion: 1feb6b1b7852`, `optLevel: "s"`, `lto: "thin"`, `keepFonts: "latin,greek"`, zero local patches). Includes the `#3882` web `setInterval` host-bridge timer fix (`6c2e51d6a`), `opencaddocument f1a3b680` / `acadrust 79e792ae`, and fork commit `6373177bb`.
+  - Pruned newly added standalone `app-boot.js` and `analytics.js` from `public/wasm/`, added both to `forbidden_files` in [package-release.sh](file:///home/surfcu/ocs-next/scripts/package-release.sh), and added `404` checks in [verify-phase2.sh](file:///home/surfcu/ocs-next/scripts/verify-phase2.sh).
+- **Offline Worker, Profiler & `.dwg` Audit Gates (`6373177bb`):**
+  - `node scripts/verify-dim-blocks.mjs`: `5/5` fixtures passed (`v7 Ok`, `blank.dxf` 16-byte prefix `07000000000008000000000100000000`).
+  - `node scripts/profile-large-dxf.mjs`: `synthetic:20MiB` `1,263.3 ms` (`6.44 -> 224.19 MiB`), `synthetic:50MiB` `2,988.5 ms` (`6.44 -> 515.88 MiB`).
+  - `./scripts/verify-dwg-audit.sh`: **`22/22` passed** strict `v7` `ocs_web_worker` re-parse, `ODAFileConverter v27.10.0.0` (`Audit=1`, `0` `.err` files), and `ezdxf 1.4.5` (`0` audit errors, `0` recover fixes) across `R14`–`2018` clean and `+1 LINE` edited outputs.
+- **Deterministic Slim Release Archive (`./scripts/package-release.sh`):**
+  - Packaged `dist/opencadstudio-0.2.0.tar.gz` (`50,268,883` B / `47.94 MiB`, deterministic SHA-256 `4d29a943a0ac048eb00487b04cb63989db3646f03c91910c1c01bf7ceec1e117`, verified byte-identical across consecutive builds).
+- **Dual-Version Live Nextcloud Verification (`./scripts/verify-phase2.sh`):**
+  - **Nextcloud 31 (`nextcloud:31-apache`):** Exited `0` (`ALL PHASE 1 CLI CHECKS PASSED`, `ALL FRONTEND HOST LIVE INTEGRATION TESTS PASSED`, `ALL DIMENSION BLOCK & FIXTURE CHECKS PASSED`, `ALL PHASE 2 CLI CHECKS PASSED`).
+  - **Nextcloud 35 (`nextcloud:35-apache`):** Exited `0` (`ALL PHASE 1 CLI CHECKS PASSED`, `ALL FRONTEND HOST LIVE INTEGRATION TESTS PASSED`, `ALL DIMENSION BLOCK & FIXTURE CHECKS PASSED`, `ALL PHASE 2 CLI CHECKS PASSED`).

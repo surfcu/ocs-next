@@ -1,6 +1,6 @@
 # Upstream `OCS_REF` Release-Bump Runbook (`ocs-next`)
 
-Repeatable checklist for upgrading the bundled `HakanSeven12/OpenCADStudio` WASM engine (`OCS_REF` in [build-ocs-wasm.sh](file:///home/surfcu/ocs-next/spike/build-ocs-wasm.sh)) inside `ocs-next`.
+Repeatable checklist for upgrading the bundled Open CAD Studio WASM engine (`OCS_REPO` / `OCS_REF` in [build-ocs-wasm.sh](file:///home/surfcu/ocs-next/spike/build-ocs-wasm.sh), currently tracking `surfcu/OpenCADStudio`) inside `ocs-next`.
 
 ---
 
@@ -18,7 +18,7 @@ Repeatable checklist for upgrading the bundled `HakanSeven12/OpenCADStudio` WASM
 ## 2. Check & Rebase `patches/*.patch`
 
 > **Invariant:** Never edit `vendor/OpenCADStudio/` without either retiring merged upstream fixes or exporting cleanly to `patches/*.patch`.
-> **Current Status (`v2026.46`):** `0001-web-embed-bridge.patch` was merged upstream in `HakanSeven12/OpenCADStudio#3025` and retired. Only [0001-upstream-proj4wkt-native-only.patch](file:///home/surfcu/ocs-next/patches/0001-upstream-proj4wkt-native-only.patch) (upstream backport `23617c62a6`) remains for `v2026.46`; drop it when bumping to `v2026.47+`.
+> **Current Status (`surfcu/OpenCADStudio` `main` `6373177bb`):** **Zero (`0`) active patches.** `0001-web-embed-bridge.patch` was merged upstream in `HakanSeven12/OpenCADStudio#3025` (`v2026.46`) and retired; `0001-upstream-proj4wkt-native-only.patch` (`23617c62a6`) shipped upstream in `v2026.47+` and was retired. Standalone `app-boot.js` and `analytics.js` copied by Trunk are pruned from `public/wasm/` and blocked in `scripts/package-release.sh`.
 
 1. Inspect the new upstream release notes and fetch tags into the local clone:
    ```bash
@@ -48,15 +48,17 @@ Repeatable checklist for upgrading the bundled `HakanSeven12/OpenCADStudio` WASM
 
 ## 3. Update `OCS_REF` & Rebuild WASM + JS Assets
 
-1. Update the default `OCS_REF` tag in [build-ocs-wasm.sh](file:///home/surfcu/ocs-next/spike/build-ocs-wasm.sh#L15):
+1. Update `DEFAULT_OCS_REF` and `OCS_EXPECTED_COMMIT` in [build-ocs-wasm.sh](file:///home/surfcu/ocs-next/spike/build-ocs-wasm.sh#L15-L17):
    ```bash
-   OCS_REF="${OCS_REF:-<NEW_TAG>}"
+   DEFAULT_OCS_REF="<NEW_REF>"
+   OCS_REF="${OCS_REF:-${DEFAULT_OCS_REF}}"
+   OCS_EXPECTED_COMMIT="${OCS_EXPECTED_COMMIT:-<NEW_40_CHAR_COMMIT_SHA>}"
    ```
-2. Reset `vendor/OpenCADStudio` to clean upstream state so `--force-build` clones/checks out and re-applies patches cleanly, then build and install into `public/wasm/` (`spike/build-ocs-wasm.sh` defaults to `--opt-level=s --lto=thin --keep-fonts=latin,greek`):
+2. Reset `vendor/OpenCADStudio` to clean upstream state so `--force-build` clones/checks out and re-applies patches cleanly, then build and install into `public/wasm/` (`spike/build-ocs-wasm.sh` defaults to `--opt-level=s --lto=thin --keep-fonts=latin,greek`; pass `OCS_FORCE_FETCH=1` when `Cargo.lock` bumped crates so Trunk does not pass `--offline`):
    ```bash
    git -C vendor/OpenCADStudio reset --hard
    git -C vendor/OpenCADStudio clean -fd
-   ./spike/build-ocs-wasm.sh --force-build --install-app
+   OCS_FORCE_FETCH=1 ./spike/build-ocs-wasm.sh --force-build --install-app
    ```
    Confirm the build output verifies:
    - SRI `sha384` hashes in `vendor/OpenCADStudio/dist/app/index.html`

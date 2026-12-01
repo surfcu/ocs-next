@@ -1,8 +1,8 @@
 # Open CAD Studio for Nextcloud (`ocs-next`)
 
-A thin, self-hosted Nextcloud integration (`opencadstudio`) that opens `.dwg` and `.dxf` files from **Nextcloud Files** inside a bundled WebAssembly build of [Open CAD Studio](https://github.com/HakanSeven12/OpenCADStudio) and writes edits back over WebDAV as new file versions—with **no server-side CAD converter or daemon**.
+A thin, self-hosted Nextcloud integration (`opencadstudio`) that opens `.dwg` and `.dxf` files from **Nextcloud Files** inside a bundled WebAssembly build of [Open CAD Studio](https://github.com/surfcu/OpenCADStudio) (fork of [HakanSeven12/OpenCADStudio](https://github.com/HakanSeven12/OpenCADStudio)) and writes edits back over WebDAV as new file versions—with **no server-side CAD converter or daemon**.
 
-> **Status:** **Phase 3 automated hardening & `ODAFileConverter` `R14`–`2018` `AUDIT` matrix complete** (pinned to upstream `v2026.46` with `?embed=1` bridge `#3025` and `#3022` merged upstream; 1-month real-drawing dogfooding remains before Phase 4). Supports **Nextcloud 31–35**. Editable `.dxf` sessions save in-place over WebDAV with mandatory `If-Match` ETag + pre-`PUT` size/checksum/lock verification, conflict prompts (`412`/`423` -> Save as copy + session target adoption), `900 s` TTL collaborative locks (`180 s` heartbeat, `ocs_file_locks` coordinates Open CAD Studio sessions while WebDAV `If-Match` + `files_versions` protects against external WebDAV writes), `+ New -> New DXF drawing`, configurable large-drawing confirmation (`large_file_warn_bytes`), and `files_versions` recovery; `.dwg` opens keep **Save as copy** locked through the 1-month dogfooding gate and also expose a one-click **Save copy as .dxf** escape hatch for lossless in-place editing. Always keep backups of production drawings.
+> **Status:** **Phase 3 automated hardening & `ODAFileConverter` `R14`–`2018` `AUDIT` matrix complete** (pinned to `surfcu/OpenCADStudio` `main` `6373177bb`, fork of `HakanSeven12/OpenCADStudio`, with zero local patches; 1-month real-drawing dogfooding remains before Phase 4). Supports **Nextcloud 31–35**. Editable `.dxf` sessions save in-place over WebDAV with mandatory `If-Match` ETag + pre-`PUT` size/checksum/lock verification, conflict prompts (`412`/`423` -> Save as copy + session target adoption), `900 s` TTL collaborative locks (`180 s` heartbeat, `ocs_file_locks` coordinates Open CAD Studio sessions while WebDAV `If-Match` + `files_versions` protects against external WebDAV writes), `+ New -> New DXF drawing`, configurable large-drawing confirmation (`large_file_warn_bytes`), and `files_versions` recovery; `.dwg` opens keep **Save as copy** locked through the 1-month dogfooding gate and also expose a one-click **Save copy as .dxf** escape hatch for lossless in-place editing. Always keep backups of production drawings.
 
 ---
 
@@ -62,7 +62,7 @@ cargo install trunk wasm-bindgen-cli
 ```bash
 ./spike/build-ocs-wasm.sh
 ```
-This clones `HakanSeven12/OpenCADStudio` into `vendor/OpenCADStudio`, applies any `patches/*.patch`, compiles the `wasm32-unknown-unknown` bundle via Trunk, and outputs static files into `spike/dist/`.
+This clones `surfcu/OpenCADStudio` into `vendor/OpenCADStudio`, applies any `patches/*.patch`, compiles the `wasm32-unknown-unknown` bundle via Trunk, and outputs static files into `spike/dist/`.
 
 ### 3. Launch the Standalone Host Harness
 Serve `spike/` over HTTP so `WebAssembly.instantiateStreaming` (`application/wasm`) and same-origin `postMessage` work:
@@ -146,4 +146,4 @@ location ~ ^/(?:custom_apps|apps)/opencadstudio/public/wasm/(ocs-parse-worker\.j
 ## Licensing
 
 - **Nextcloud integration shell (`ocs-next`):** `AGPL-3.0-or-later` (see [LICENSE](file:///home/surfcu/ocs-next/LICENSE))
-- **Open CAD Studio engine (`public/wasm/`):** `GPL-3.0` (upstream [HakanSeven12/OpenCADStudio](https://github.com/HakanSeven12/OpenCADStudio); see [THIRD_PARTY_NOTICES.md](file:///home/surfcu/ocs-next/THIRD_PARTY_NOTICES.md) for pinned commit and Complete Corresponding Source instructions)
+- **Open CAD Studio engine (`public/wasm/`):** `GPL-3.0-or-later` (built from [surfcu/OpenCADStudio](https://github.com/surfcu/OpenCADStudio), fork of [HakanSeven12/OpenCADStudio](https://github.com/HakanSeven12/OpenCADStudio); see [THIRD_PARTY_NOTICES.md](file:///home/surfcu/ocs-next/THIRD_PARTY_NOTICES.md) for pinned commit, Apache-2.0 notices, and Complete Corresponding Source instructions)
