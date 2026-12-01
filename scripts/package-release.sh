@@ -86,8 +86,16 @@ for rel in "${REQUIRED_FILES[@]}"; do
 done
 
 STAGE_PARENT="$(mktemp -d)"
+TMP_ARCHIVE=""
+TMP_SHA=""
 cleanup() {
   rm -rf "$STAGE_PARENT"
+  if [[ -n "$TMP_ARCHIVE" ]]; then
+    rm -f "$TMP_ARCHIVE"
+  fi
+  if [[ -n "$TMP_SHA" ]]; then
+    rm -f "$TMP_SHA"
+  fi
 }
 trap cleanup EXIT
 
@@ -181,6 +189,8 @@ find "$STAGE_APP" -type f -exec chmod 0644 {} +
 ARCHIVE_NAME="${APP_ID}-${APP_VERSION}.tar.gz"
 ARCHIVE_PATH="$DIST_DIR/$ARCHIVE_NAME"
 SHA_PATH="${ARCHIVE_PATH}.sha256"
+TMP_ARCHIVE="$DIST_DIR/.${ARCHIVE_NAME}.tmp.$$"
+TMP_SHA="$DIST_DIR/.${ARCHIVE_NAME}.sha256.tmp.$$"
 
 GZIP=-n tar -C "$STAGE_PARENT" \
   --sort=name \
@@ -188,11 +198,12 @@ GZIP=-n tar -C "$STAGE_PARENT" \
   --owner=0 \
   --group=0 \
   --numeric-owner \
-  -czf "$ARCHIVE_PATH" \
+  -czf "$TMP_ARCHIVE" \
   "$APP_ID"
 
-# Self-verify archive hygiene (allowlist, forbidden paths, slim font set, and catalogs)
-python3 - "$ARCHIVE_PATH" "$APP_ID" "$SLIM_FONT_STEMS" <<'PY'
+# Self-verify archive hygiene (allowlist, forbidden paths, byte integrity, workerVersion, determinism)
+python3 - "$TMP_ARCHIVE" "$APP_ID" "$SLIM_FONT_STEMS" <<'PY'
+import hashlib
 import json
 import re
 import sys
@@ -228,20 +239,36 @@ expected_ttfs = {f"{app_id}/public/wasm/fonts/{stem}.ttf" for stem in stems}
 js_bundle_re = re.compile(rf"^{re.escape(app_id)}/public/wasm/OpenCADStudio-[0-9a-f]+\.js$")
 wasm_bundle_re = re.compile(rf"^{re.escape(app_id)}/public/wasm/OpenCADStudio-[0-9a-f]+_bg\.wasm$")
 logo_hashed_re = re.compile(rf"^{re.escape(app_id)}/public/wasm/logo-[0-9a-f]+\.svg$")
+snippet_js_re = re.compile(rf"^{re.escape(app_id)}/public/wasm/snippets/[A-Za-z0-9_-]+/web/[A-Za-z0-9_.-]+\.js$")
 
 with tarfile.open(archive_path, "r:gz") as tf:
-    names = tf.getnames()
+    members = tf.getmembers()
+    names = [m.name for m in members]
     font_ttfs = set()
     js_bundles = set()
     wasm_bundles = set()
+    wasm_regular_files = set()
+    archived_bytes = {}
     manifest_data = None
     catalog_data = None
-    for member in tf.getmembers():
+
+    for member in members:
+        if member.mtime != 0 or member.uid != 0 or member.gid != 0:
+            raise SystemExit(
+                f"Non-deterministic tar metadata on {member.name}: mtime={member.mtime} uid={member.uid} gid={member.gid}"
+            )
+        if member.isdir() and (member.mode & 0o777) != 0o755:
+            raise SystemExit(f"Unexpected directory mode {oct(member.mode)} on {member.name}")
+        if member.isfile() and (member.mode & 0o777) != 0o644:
+            raise SystemExit(f"Unexpected file mode {oct(member.mode)} on {member.name}")
         if not member.isfile():
             continue
         name = member.name
+        if name.startswith(f"{app_id}/public/wasm/"):
+            wasm_regular_files.add(name)
         if name.startswith(f"{app_id}/public/wasm/fonts/") and name.endswith(".ttf"):
             font_ttfs.add(name)
+            archived_bytes[name] = tf.extractfile(member).read()
         elif js_bundle_re.fullmatch(name):
             js_bundles.add(name)
         elif wasm_bundle_re.fullmatch(name):
@@ -250,6 +277,15 @@ with tarfile.open(archive_path, "r:gz") as tf:
             manifest_data = json.load(tf.extractfile(member))
         elif name == f"{app_id}/public/wasm/font-catalog.json":
             catalog_data = json.load(tf.extractfile(member))
+        elif name in {
+            f"{app_id}/public/wasm/ocs-parse-worker.js",
+            f"{app_id}/public/wasm/worker_pkg/ocs_web_worker.js",
+            f"{app_id}/public/wasm/worker_pkg/ocs_web_worker_bg.wasm",
+        }:
+            archived_bytes[name] = tf.extractfile(member).read()
+
+if names != sorted(names):
+    raise SystemExit("Tar archive entries are not deterministically sorted by name")
 
 for name in names:
     if name != app_id and not name.startswith(prefix):
@@ -275,6 +311,9 @@ required_entries = {
     f"{app_id}/public/wasm/asset-manifest.json",
     f"{app_id}/public/wasm/font-catalog.json",
     f"{app_id}/public/wasm/fonts/OFL.txt",
+    f"{app_id}/public/wasm/ocs-parse-worker.js",
+    f"{app_id}/public/wasm/worker_pkg/ocs_web_worker.js",
+    f"{app_id}/public/wasm/worker_pkg/ocs_web_worker_bg.wasm",
 }
 missing = required_entries - set(names)
 if missing:
@@ -298,6 +337,61 @@ if js_bundles != expected_js or wasm_bundles != expected_wasm:
         f"wasm={sorted(wasm_bundles)} expected={sorted(expected_wasm)}"
     )
 
+# Verify strict allowlist for every file under public/wasm/
+allowed_wasm_static = {
+    f"{app_id}/public/wasm/.htaccess",
+    f"{app_id}/public/wasm/LICENSE",
+    f"{app_id}/public/wasm/asset-manifest.json",
+    f"{app_id}/public/wasm/font-catalog.json",
+    f"{app_id}/public/wasm/ocs-parse-worker.js",
+    f"{app_id}/public/wasm/logo.svg",
+    f"{app_id}/public/wasm/locale-labels.json",
+    f"{app_id}/public/wasm/discussions.json",
+    f"{app_id}/public/wasm/videos.json",
+    f"{app_id}/public/wasm/fonts/OFL.txt",
+    f"{app_id}/public/wasm/worker_pkg/ocs_web_worker.js",
+    f"{app_id}/public/wasm/worker_pkg/ocs_web_worker_bg.wasm",
+} | expected_js | expected_wasm | expected_ttfs
+unexpected_wasm_files = [
+    f for f in sorted(wasm_regular_files)
+    if f not in allowed_wasm_static and not snippet_js_re.fullmatch(f)
+]
+if unexpected_wasm_files:
+    raise SystemExit(f"Unexpected files under public/wasm/ in archive: {unexpected_wasm_files}")
+
+# Recompute workerVersion from archived worker files and verify ocs-parse-worker.js cache-busting tags
+expected_worker_ver = manifest_data.get("workerVersion", "")
+if not re.fullmatch(r"[0-9a-f]{12}", str(expected_worker_ver)):
+    raise SystemExit(f"Invalid workerVersion in asset-manifest.json: {expected_worker_ver!r}")
+worker_js_text = archived_bytes[f"{app_id}/public/wasm/ocs-parse-worker.js"].decode("utf-8")
+patched_refs = re.findall(
+    rf"\./worker_pkg/ocs_web_worker(?:_bg\.wasm|\.js)\?v=\d+&b={re.escape(expected_worker_ver)}",
+    worker_js_text,
+)
+if len(patched_refs) != 2:
+    raise SystemExit(
+        f"Expected 2 worker_pkg URLs tagged with &b={expected_worker_ver} in archived ocs-parse-worker.js, found {len(patched_refs)}"
+    )
+unpatched_worker_js = re.sub(
+    r"(\./worker_pkg/ocs_web_worker(?:_bg\.wasm|\.js)\?v=\d+)&b=[0-9a-f]+",
+    r"\1",
+    worker_js_text,
+).encode("utf-8")
+worker_hasher = hashlib.sha256()
+for rel, data in (
+    ("ocs-parse-worker.js", unpatched_worker_js),
+    ("worker_pkg/ocs_web_worker.js", archived_bytes[f"{app_id}/public/wasm/worker_pkg/ocs_web_worker.js"]),
+    ("worker_pkg/ocs_web_worker_bg.wasm", archived_bytes[f"{app_id}/public/wasm/worker_pkg/ocs_web_worker_bg.wasm"]),
+):
+    worker_hasher.update(rel.encode("utf-8"))
+    worker_hasher.update(b"\0")
+    worker_hasher.update(data)
+computed_worker_ver = worker_hasher.hexdigest()[:12]
+if computed_worker_ver != expected_worker_ver:
+    raise SystemExit(
+        f"Archived worker bytes do not match manifest workerVersion: computed={computed_worker_ver} manifest={expected_worker_ver}"
+    )
+
 if not isinstance(catalog_data, dict) or not isinstance(catalog_data.get("fonts"), dict):
     raise SystemExit("Missing or invalid font-catalog.json in archive")
 fonts = catalog_data["fonts"]
@@ -306,6 +400,10 @@ if len(fonts) < 14:
 ocs_commit = catalog_data.get("ocsCommit", "")
 if not ocs_commit or ocs_commit not in catalog_data.get("defaultBaseUrl", ""):
     raise SystemExit(f"font-catalog.json defaultBaseUrl not pinned to ocsCommit: {catalog_data!r}")
+if manifest_data.get("ocsCommit") != ocs_commit:
+    raise SystemExit(
+        f"asset-manifest.json ocsCommit ({manifest_data.get('ocsCommit')!r}) != font-catalog.json ocsCommit ({ocs_commit!r})"
+    )
 for stem, entry in fonts.items():
     if not isinstance(entry, dict):
         raise SystemExit(f"Invalid font-catalog entry for {stem}")
@@ -315,9 +413,22 @@ for stem, entry in fonts.items():
         raise SystemExit(f"Invalid size in font-catalog.json for {stem}: {entry!r}")
     if entry.get("bundled") != (stem in stems):
         raise SystemExit(f"Unexpected bundled flag in font-catalog.json for {stem}: {entry!r}")
+    if stem in stems:
+        font_member = f"{app_id}/public/wasm/fonts/{stem}.ttf"
+        font_data = archived_bytes[font_member]
+        if len(font_data) != entry["size"]:
+            raise SystemExit(f"Bundled {font_member} size mismatch: {len(font_data)} != {entry['size']}")
+        actual_sha = hashlib.sha256(font_data).hexdigest()
+        if actual_sha != entry["sha256"]:
+            raise SystemExit(f"Bundled {font_member} SHA-256 mismatch: {actual_sha} != {entry['sha256']}")
 PY
 
-(cd "$DIST_DIR" && sha256sum "$ARCHIVE_NAME" > "${ARCHIVE_NAME}.sha256")
+ARCHIVE_SHA="$(sha256sum "$TMP_ARCHIVE" | awk '{print $1}')"
+printf '%s  %s\n' "$ARCHIVE_SHA" "$ARCHIVE_NAME" > "$TMP_SHA"
+mv -f "$TMP_ARCHIVE" "$ARCHIVE_PATH"
+TMP_ARCHIVE=""
+mv -f "$TMP_SHA" "$SHA_PATH"
+TMP_SHA=""
 
 SIZE_H="$(du -h "$ARCHIVE_PATH" | awk '{print $1}')"
 echo "Packaged $ARCHIVE_PATH ($SIZE_H)"

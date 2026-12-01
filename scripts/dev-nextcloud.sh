@@ -13,8 +13,18 @@ usage() {
     exit 1
 }
 
+assert_managed_container() {
+    local label
+    label="$(docker inspect -f '{{index .Config.Labels "ocs-next.managed"}}' "${CONTAINER_NAME}" 2>/dev/null || true)"
+    if [[ "${label}" != "1" && "${CONTAINER_NAME}" != "ocs-nc-dev" && "${OCS_FORCE_RM:-0}" != "1" ]]; then
+        echo "Error: Refusing to remove container '${CONTAINER_NAME}' (missing label ocs-next.managed=1; set OCS_FORCE_RM=1 to override)." >&2
+        exit 1
+    fi
+}
+
 cmd_up() {
     if docker ps -a --format '{{.Names}}' | grep -qx "${CONTAINER_NAME}"; then
+        assert_managed_container
         echo "Removing existing container ${CONTAINER_NAME}..."
         docker rm -f "${CONTAINER_NAME}" >/dev/null
     fi
@@ -22,6 +32,7 @@ cmd_up() {
     echo "Starting ${NC_IMAGE} container '${CONTAINER_NAME}' on http://127.0.0.1:${NC_PORT}..."
     docker run -d \
         --name "${CONTAINER_NAME}" \
+        --label "ocs-next.managed=1" \
         -p "127.0.0.1:${NC_PORT}:80" \
         -e "SQLITE_DATABASE=nextcloud" \
         -e "NEXTCLOUD_ADMIN_USER=${NC_USER}" \
@@ -117,6 +128,7 @@ cmd_up() {
 
 cmd_down() {
     if docker ps -a --format '{{.Names}}' | grep -qx "${CONTAINER_NAME}"; then
+        assert_managed_container
         docker rm -f "${CONTAINER_NAME}"
         echo "Removed container ${CONTAINER_NAME}."
     else

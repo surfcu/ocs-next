@@ -66,6 +66,25 @@ class RegisterMimeTypes implements IRepairStep {
      * @param array<string, mixed> $additions
      */
     private function mergeJsonFile(string $path, array $additions, IOutput $output): void {
+        $lockPath = rtrim(sys_get_temp_dir(), '/\\') . '/ocs-mime-' . hash('sha256', $path) . '.lock';
+        $lockHandle = @fopen($lockPath, 'c');
+        if (is_resource($lockHandle)) {
+            @flock($lockHandle, LOCK_EX);
+        }
+        try {
+            $this->mergeJsonFileLocked($path, $additions, $output);
+        } finally {
+            if (is_resource($lockHandle)) {
+                @flock($lockHandle, LOCK_UN);
+                @fclose($lockHandle);
+            }
+        }
+    }
+
+    /**
+     * @param array<string, mixed> $additions
+     */
+    private function mergeJsonFileLocked(string $path, array $additions, IOutput $output): void {
         $existing = [];
         if (is_file($path)) {
             $raw = file_get_contents($path);

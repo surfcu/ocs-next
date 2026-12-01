@@ -78,7 +78,10 @@ function installAssetShims(wasmBaseUrl, metaUrlTemplate, fontUrlTemplate, worker
       if (fontUrlTemplate && /^[a-z0-9_]+\.ttf$/i.test(fontName)) {
         return fontUrlTemplate.replace('__OCS_FONT__', encodeURIComponent(fontName))
       }
-      return new URL(clean, wasmBaseUrl).toString()
+      if (/^[a-z0-9_.-]+$/i.test(fontName) && fontName !== '.' && fontName !== '..') {
+        return new URL(`fonts/${fontName}`, wasmBaseUrl).toString()
+      }
+      return input
     }
     return input
   }

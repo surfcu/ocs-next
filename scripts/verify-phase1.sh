@@ -157,8 +157,10 @@ if [[ -n "${VIEWER_HAS_SHARE}" ]]; then
     grep -q 'data-can-write="0"' "${TMP_DIR}/viewer_edit.html" || fail "Viewer share missing data-can-write=\"0\""
     grep -q 'data-view-only="1"' "${TMP_DIR}/viewer_edit.html" || fail "Viewer share missing data-view-only=\"1\""
     pass "Viewer read-only share enforces data-can-write=\"0\" (fileId=${VIEWER_HAS_SHARE})"
+elif [[ "${OCS_ALLOW_SKIP_VIEWER:-0}" == "1" ]]; then
+    echo "INFO: No shared file found for user '${VIEWER_USER}'; skipping viewer read-only check (OCS_ALLOW_SKIP_VIEWER=1)."
 else
-    echo "INFO: No shared file found for user '${VIEWER_USER}'; skipping viewer read-only check."
+    fail "No shared file found for user '${VIEWER_USER}' (set OCS_ALLOW_SKIP_VIEWER=1 to bypass)"
 fi
 
 echo "ALL PHASE 1 CLI CHECKS PASSED"

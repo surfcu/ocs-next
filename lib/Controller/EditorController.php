@@ -163,6 +163,7 @@ class EditorController extends Controller {
         }
 
         $activeLock = null;
+        $lockLookupFailed = false;
         try {
             $activeLock = $this->lockService->getActiveLock($canonicalFileId);
         } catch (\Throwable $e) {
@@ -172,6 +173,7 @@ class EditorController extends Controller {
                 'exception' => $e,
             ]);
             $activeLock = null;
+            $lockLookupFailed = true;
         }
         $lockedByOther = ($activeLock !== null && $activeLock['holderUid'] !== $user->getUID());
         $lockedBy = $lockedByOther ? ($activeLock['holderDisplayName'] ?: $activeLock['holderUid']) : '';
@@ -215,7 +217,7 @@ class EditorController extends Controller {
                 'relativePath' => $relativePath,
                 'userId' => $user->getUID(),
                 'canWrite' => $canWrite,
-                'viewOnly' => (!$canWrite || $lockedByOther),
+                'viewOnly' => (!$canWrite || $lockedByOther || $lockLookupFailed),
                 'lockedBy' => $lockedBy,
                 'fileSize' => $fileSize,
                 'warnSizeBytes' => $warnSizeBytes,

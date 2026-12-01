@@ -515,11 +515,13 @@ pass "files_versions WebDAV MOVE restore recovered exact V1 bytes"
 echo "=== 6. Checking JS bundle freshness and running compiled frontend host + worker integration checks ==="
 for bundle in files-action.js editor-host.js frame-boot.js admin-settings.js; do
     [[ -f "${ROOT_DIR}/js/${bundle}" ]] || fail "Missing built bundle js/${bundle}"
-    if [[ "${ROOT_DIR}/src/${bundle}" -nt "${ROOT_DIR}/js/${bundle}" ]]; then
-        fail "Stale built bundle: src/${bundle} is newer than js/${bundle} (run npm run build)"
-    fi
+    for dep in "${ROOT_DIR}/src/${bundle}" "${ROOT_DIR}/package.json" "${ROOT_DIR}/scripts/build-js.mjs"; do
+        if [[ "${dep}" -nt "${ROOT_DIR}/js/${bundle}" ]]; then
+            fail "Stale built bundle: ${dep} is newer than js/${bundle} (run npm run build)"
+        fi
+    done
 done
-pass "Built js/*.js bundles are up to date with src/*.js"
+pass "Built js/*.js bundles are up to date with src/*.js, package.json, and scripts/build-js.mjs"
 
 docker exec "${CONTAINER_NAME}" php -r '
     $dbPath = is_file("/var/www/html/data/nextcloud.db") ? "/var/www/html/data/nextcloud.db" : "/var/www/html/data/owncloud.db";
@@ -579,12 +581,21 @@ grep -q 'id="ocs-size-modal"[^>]*hidden' "${TMP_DIR}/edit_default.html" || fail 
 pass "large_file_warn_bytes SSR config (string & integer) toggles warning gate and deferred iframe cleanly"
 
 echo "=== 8. Checking allowlisted slim release tarball packaging (scripts/package-release.sh) ==="
+APP_VERSION="$(python3 - "${ROOT_DIR}/appinfo/info.xml" <<'PY'
+import sys, xml.etree.ElementTree as ET
+ver = (ET.parse(sys.argv[1]).getroot().findtext("version") or "").strip()
+if not ver:
+    raise SystemExit("Missing <version> in appinfo/info.xml")
+print(ver)
+PY
+)"
+ARCHIVE_NAME="opencadstudio-${APP_VERSION}.tar.gz"
 rm -f "${ROOT_DIR}/dist/opencadstudio-"*-slim.tar.gz*
 "${ROOT_DIR}/scripts/package-release.sh" >/dev/null
-(cd "${ROOT_DIR}/dist" && sha256sum -c opencadstudio-0.2.0.tar.gz.sha256 >/dev/null)
-TAR_ENTRIES="$(tar -tzf "${ROOT_DIR}/dist/opencadstudio-0.2.0.tar.gz")"
+(cd "${ROOT_DIR}/dist" && sha256sum -c "${ARCHIVE_NAME}.sha256" >/dev/null)
+TAR_ENTRIES="$(tar -tzf "${ROOT_DIR}/dist/${ARCHIVE_NAME}")"
 grep -qx 'opencadstudio/public/wasm/LICENSE' <<< "${TAR_ENTRIES}" || fail "Release tarball missing public/wasm/LICENSE"
-pass "Release tarball dist/opencadstudio-0.2.0.tar.gz packaged and verified (including GPL-3.0 LICENSE)"
+pass "Release tarball dist/${ARCHIVE_NAME} packaged and verified (including GPL-3.0 LICENSE)"
 
 echo "=== 9. Checking Admin Settings UI, SHA-256 font pack downloader, and IAppData font serving ==="
 MOCK_FONT_DIR="/tmp/ocs-mock-fonts-$$"
@@ -734,6 +745,13 @@ for _ in $(seq 1 20); do
 done
 docker exec "${CONTAINER_NAME}" curl -fsS "http://127.0.0.1:18089/direct/cyrillic.ttf" -o /dev/null || fail "Mock font HTTP server did not become ready"
 
+# S1-H1: Private/loopback literal IP must be rejected at config save when allow_local_remote_servers=false
+docker exec -u www-data "${CONTAINER_NAME}" php occ config:system:set allow_local_remote_servers --value=false --type=boolean >/dev/null
+PRIV_IP_CODE="$(curl -sS -b "${ADMIN_JAR}" -X POST -H 'Content-Type: application/json' -H "requesttoken: ${SETTINGS_TOKEN}" \
+    -d '{"largeFileWarnMib":"20","fontSourceBaseUrl":"https://127.0.0.1:8443/fonts/"}' \
+    -o /dev/null -w '%{http_code}' "${BASE_URL}/index.php/apps/opencadstudio/settings/config")"
+[[ "${PRIV_IP_CODE}" == "400" ]] || fail "Expected 400 for https://127.0.0.1:8443/ with allow_local_remote_servers=false, got ${PRIV_IP_CODE}"
+
 docker exec -u www-data "${CONTAINER_NAME}" php occ config:system:set allow_local_remote_servers --value=true --type=boolean >/dev/null
 
 BAD_CFG_CODE="$(curl -sS -b "${ADMIN_JAR}" -X POST -H 'Content-Type: application/json' -H "requesttoken: ${SETTINGS_TOKEN}" \
@@ -741,7 +759,7 @@ BAD_CFG_CODE="$(curl -sS -b "${ADMIN_JAR}" -X POST -H 'Content-Type: application
     -o /dev/null -w '%{http_code}' "${BASE_URL}/index.php/apps/opencadstudio/settings/config")"
 [[ "${BAD_CFG_CODE}" == "400" ]] || fail "Expected 400 for ftp:// fontSourceBaseUrl, got ${BAD_CFG_CODE}"
 
-for meta_url in 'http://169.254.169.254/' 'http://[::ffff:169.254.169.254]/'; do
+for meta_url in 'http://169.254.169.254/' 'http://[::ffff:169.254.169.254]/' 'http://metadata.google.internal/'; do
     META_IP_CODE="$(curl -sS -b "${ADMIN_JAR}" -X POST -H 'Content-Type: application/json' -H "requesttoken: ${SETTINGS_TOKEN}" \
         -d "{\"largeFileWarnMib\":\"20\",\"fontSourceBaseUrl\":\"${meta_url}\"}" \
         -o /dev/null -w '%{http_code}' "${BASE_URL}/index.php/apps/opencadstudio/settings/config")"
@@ -819,6 +837,27 @@ CYR_304="$(curl -sS -b "${ADMIN_JAR}" -H "If-None-Match: ${CYR_ETAG}" -o /dev/nu
     "${BASE_URL}/index.php/apps/opencadstudio/font/cyrillic.ttf")"
 [[ "${CYR_304}" == "304" ]] || fail "Expected 304 for appdata cyrillic.ttf If-None-Match, got ${CYR_304}"
 pass "Verified cyrillic pack installs into IAppData and serves 200/304 with exact SHA-256"
+
+# S1-M1: Same-size byte corruption of appdata font must be rejected (404, never served with catalog ETag)
+docker exec -u www-data "${CONTAINER_NAME}" php -r '
+    require_once "/var/www/html/lib/base.php";
+    $svc = \OC::$server->get(\OCA\OpenCadStudio\Service\FontPackService::class);
+    $resolved = $svc->resolveFontForServing("cyrillic.ttf");
+    if (!is_array($resolved) || !isset($resolved["file"])) {
+        fwrite(STDERR, "Expected installed appdata cyrillic.ttf before tamper test\n");
+        exit(1);
+    }
+    $file = $resolved["file"];
+    $raw = $file->getContent();
+    $pos = strlen($raw) - 10;
+    $raw[$pos] = chr(ord($raw[$pos]) ^ 0xFF);
+    $file->putContent($raw);
+'
+TAMPERED_FONT_CODE="$(curl -sS -D "${TMP_DIR}/tampered_font.hdr" -b "${ADMIN_JAR}" -o /dev/null -w '%{http_code}' \
+    "${BASE_URL}/index.php/apps/opencadstudio/font/cyrillic.ttf")"
+[[ "${TAMPERED_FONT_CODE}" == "404" ]] || fail "Tampered same-size appdata cyrillic.ttf was served (HTTP ${TAMPERED_FONT_CODE})"
+grep -qi '^Cache-Control:.*no-store' <<< "$(tr -d '\r' < "${TMP_DIR}/tampered_font.hdr")" || fail "404 on tampered appdata font missing Cache-Control: no-store"
+pass "Same-size corrupted appdata font rejected with 404 Cache-Control: no-store (S1-M1)"
 
 CYR_REM_CODE="$(curl -sS -b "${ADMIN_JAR}" -X POST -H 'Content-Type: application/json' -H "requesttoken: ${SETTINGS_TOKEN}" \
     -d '{}' -o "${TMP_DIR}/cyr_remove.json" -w '%{http_code}' "${BASE_URL}/index.php/apps/opencadstudio/settings/fonts/cyrillic/remove")"

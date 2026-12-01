@@ -125,7 +125,8 @@ class LockService {
                     ->set('owner_display_name', $qb->createNamedParameter($safeDisplayName))
                     ->set('expires_at', $qb->createNamedParameter($expiresAt, IQueryBuilder::PARAM_INT))
                     ->where($qb->expr()->eq('file_id', $qb->createNamedParameter($fileId, IQueryBuilder::PARAM_INT)))
-                    ->andWhere($qb->expr()->eq('owner_uid', $qb->createNamedParameter($uid)));
+                    ->andWhere($qb->expr()->eq('owner_uid', $qb->createNamedParameter($uid)))
+                    ->andWhere($qb->expr()->eq('lock_token', $qb->createNamedParameter((string)$existing['lock_token'])));
                 if (!$force) {
                     $qb->andWhere($qb->expr()->eq('tab_id', $qb->createNamedParameter($safeTabId)));
                 }

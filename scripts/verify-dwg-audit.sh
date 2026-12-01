@@ -81,6 +81,13 @@ cleanup() {
 trap cleanup EXIT
 
 if (( REBUILD_IMAGE == 1 )) || ! docker image inspect "${IMAGE_NAME}" >/dev/null 2>&1; then
+  if [[ -z "${ODA_DEB_SHA256}" ]]; then
+    if [[ "${OCS_REQUIRE_PINNED_ODA:-0}" == "1" ]]; then
+      echo "FAIL: OCS_ODA_DEB_SHA256 must be set when OCS_REQUIRE_PINNED_ODA=1" >&2
+      exit 1
+    fi
+    echo "WARN: OCS_ODA_DEB_SHA256 is unset; ODAFileConverter .deb SHA-256 will be printed but not pinned." >&2
+  fi
   echo "=== Building Docker image ${IMAGE_NAME} (ODAFileConverter + ezdxf + libredwg) ==="
   CTX="${WORKDIR}/docker-ctx"
   mkdir -p "${CTX}"
@@ -203,6 +210,14 @@ for d in /work/stage_a_in/*; do
   mkdir -p "/work/stage_a_dxf/${label}"
   xvfb-run -a ODAFileConverter "${d}" "/work/stage_a_dxf/${label}" "ACAD2018" "DXF" "0" "1" "*.dwg"
 done
+
+# Fail fast if Stage A ODA conversions produced any .err files
+stage_a_errs="$(find /work/stage_a_in /work/stage_a_dxf -type f -name '*.err' | sort)"
+if [[ -n "${stage_a_errs}" ]]; then
+  echo "FAIL: Stage A ODAFileConverter produced .err files:" >&2
+  printf '%s\n' "${stage_a_errs}" >&2
+  exit 1
+fi
 SH
 docker run --rm --user "$(id -u):$(id -g)" -e LC_ALL=C.UTF-8 -e HOME=/tmp -v "${WORKDIR}:/work" "${IMAGE_NAME}" bash /work/stage_a.sh
 
@@ -459,6 +474,10 @@ for c in stage_b:
         failures.append(f"{ver}/{stem} clean: ezdxf audit/recover errors ({clean_info})")
     if edited_info["auditErrors"] != 0 or edited_info["recoverErrors"] != 0:
         failures.append(f"{ver}/{stem} edited: ezdxf audit/recover errors ({edited_info})")
+    if clean_info["modelspaceEntities"] != base_info["modelspaceEntities"]:
+        failures.append(
+            f"{ver}/{stem}: clean modelspace expected {base_info['modelspaceEntities']} (baseline), got {clean_info['modelspaceEntities']}"
+        )
     if edited_info["modelspaceEntities"] != clean_info["modelspaceEntities"] + 1:
         failures.append(
             f"{ver}/{stem}: edited modelspace expected {clean_info['modelspaceEntities'] + 1}, got {edited_info['modelspaceEntities']}"
@@ -485,6 +504,13 @@ PY
 cat > "${WORKDIR}/stage_c.sh" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
+ODA_VER="$(dpkg-query -W -f='${Version}' odafileconverter 2>/dev/null || echo unknown)"
+EZDXF_VER="$(python3 -c 'import ezdxf; print(ezdxf.__version__)' 2>/dev/null || echo unknown)"
+DWGREAD_STATE="absent (diagnostic skipped)"
+if command -v dwgread >/dev/null 2>&1; then
+  DWGREAD_STATE="present (diagnostic)"
+fi
+echo "Audit toolchain: ODAFileConverter=${ODA_VER}, ezdxf=${EZDXF_VER}, dwgread=${DWGREAD_STATE}"
 xvfb-run -a ODAFileConverter "/work/stage_b_out" "/work/stage_c_dxf" "ACAD2018" "DXF" "0" "1" "*.dwg"
 xvfb-run -a ODAFileConverter "/work/stage_b_out" "/work/stage_c_dwg" "ACAD2018" "DWG" "0" "1" "*.dwg"
 python3 /work/stage_c_verify.py /work/stage_b.json /work/stage_a_dxf /work/stage_c_dxf /work/stage_c_dwg /work/stage_b_out /work/final_report.json

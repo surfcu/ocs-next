@@ -353,8 +353,29 @@ document.addEventListener('DOMContentLoaded', () => {
   let saveRequestPending = false
   let pendingSaveFormat = null
   let saveQueueRunning = false
-  let pendingSaveBatch = null
+  let pendingSaveQueue = []
+  let documentEpoch = 0
+  let highestAcceptedSaveSeq = 0
   const customSaveTimeoutMs = Number(root.dataset.saveTimeoutMs || 0)
+
+  function parseSaveSeq(saveId) {
+    if (typeof saveId === 'number' && Number.isSafeInteger(saveId) && saveId > 0) {
+      return saveId
+    }
+    if (typeof saveId !== 'string') return null
+    const match = /^(?:save-)?(\d+)$/.exec(saveId.trim())
+    if (!match) return null
+    const seq = Number(match[1])
+    return Number.isSafeInteger(seq) && seq > 0 ? seq : null
+  }
+
+  function discardPendingSaves(reason) {
+    const dropped = pendingSaveQueue
+    pendingSaveQueue = []
+    for (const batch of dropped) {
+      finishSaveIds(batch.saveIds, false, { error: reason })
+    }
+  }
 
   const davBase = `${generateRemoteUrl('dav')}/files/${encodeURIComponent(userId)}`
 
@@ -726,18 +747,28 @@ document.addEventListener('DOMContentLoaded', () => {
 
   function startHeartbeat(heartbeatSeconds = 180) {
     clearHeartbeat()
-    if (!activeFileId || !lockToken || effectiveReadOnly) return
+    if (!activeFileId || !lockToken || effectiveReadOnly || pageHidden) return
     const intervalMs = Math.max(15000, Number(heartbeatSeconds || 180) * 1000)
     lockHeartbeatTimer = window.setInterval(async () => {
-      if (!activeFileId || !lockToken || effectiveReadOnly) {
+      if (!activeFileId || !lockToken || effectiveReadOnly || pageHidden) {
         clearHeartbeat()
         return
       }
+      const reqFileId = activeFileId
+      const reqToken = lockToken
+      const reqEpoch = lockStateEpoch
+      const isStaleHeartbeat = () =>
+        pageHidden ||
+        effectiveReadOnly ||
+        activeFileId !== reqFileId ||
+        lockToken !== reqToken ||
+        lockStateEpoch !== reqEpoch
       try {
         const res = await axios.post(
-          generateUrl('/apps/opencadstudio/lock/{fileId}/heartbeat', { fileId: activeFileId }),
-          { token: lockToken }
+          generateUrl('/apps/opencadstudio/lock/{fileId}/heartbeat', { fileId: reqFileId }),
+          { token: reqToken }
         )
+        if (isStaleHeartbeat()) return
         if (!res.data?.ok) {
           await handleLostHeartbeat(409, res.data)
           return
@@ -748,6 +779,7 @@ document.addEventListener('DOMContentLoaded', () => {
           lockExpiresAtMs = expiresAtSec * 1000
         }
       } catch (err) {
+        if (isStaleHeartbeat()) return
         const status = err?.response?.status
         if (status === 409 || status === 423 || status === 401 || status === 403 || status === 404) {
           await handleLostHeartbeat(status, err.response?.data)
@@ -833,6 +865,8 @@ document.addEventListener('DOMContentLoaded', () => {
         { tabId, force: true }
       )
       if (res.data?.acquired && res.data?.token) {
+        documentEpoch += 1
+        discardPendingSaves('Canceled by lock takeover')
         recordAcquiredLock(res.data)
         canTakeOverLock = false
         lockedBy = ''
@@ -1152,37 +1186,66 @@ document.addEventListener('DOMContentLoaded', () => {
     if (lostHeartbeatInFlight) {
       await lostHeartbeatInFlight
     }
-    if (!activeFileId || !lockToken || effectiveReadOnly || lockLost) return false
+    if (!activeFileId || !lockToken || effectiveReadOnly || lockLost || pageHidden) return false
+    const reqFileId = activeFileId
+    const reqToken = lockToken
+    const reqEpoch = lockStateEpoch
+    const isStaleCheck = () =>
+      pageHidden ||
+      effectiveReadOnly ||
+      activeFileId !== reqFileId ||
+      lockToken !== reqToken ||
+      lockStateEpoch !== reqEpoch
     try {
       const res = await axios.post(
-        generateUrl('/apps/opencadstudio/lock/{fileId}/heartbeat', { fileId: activeFileId }),
-        { token: lockToken }
+        generateUrl('/apps/opencadstudio/lock/{fileId}/heartbeat', { fileId: reqFileId }),
+        { token: reqToken }
       )
+      if (pageHidden || effectiveReadOnly || activeFileId !== reqFileId) return false
+      if (isStaleCheck()) {
+        if (lostHeartbeatInFlight) {
+          await lostHeartbeatInFlight
+          return !lockLost && !effectiveReadOnly && !pageHidden && activeFileId === reqFileId && Boolean(lockToken)
+        }
+        return false
+      }
       if (!res.data?.ok) {
         await handleLostHeartbeat(409, res.data)
-        return !lockLost && Boolean(lockToken)
+        return !lockLost && !effectiveReadOnly && !pageHidden && activeFileId === reqFileId && Boolean(lockToken)
       }
       consecutiveHeartbeatFailures = 0
       const expiresAtSec = Number(res.data.expiresAt || 0)
       if (expiresAtSec > 0) {
         lockExpiresAtMs = expiresAtSec * 1000
       }
-      return true
+      return !lockLost && !isStaleCheck()
     } catch (err) {
+      if (pageHidden || effectiveReadOnly || activeFileId !== reqFileId) return false
+      if (isStaleCheck()) {
+        if (lostHeartbeatInFlight) {
+          await lostHeartbeatInFlight
+          return !lockLost && !effectiveReadOnly && !pageHidden && activeFileId === reqFileId && Boolean(lockToken)
+        }
+        return false
+      }
       const status = err?.response?.status
       if (status === 401 || status === 403 || status === 404 || status === 409 || status === 423) {
         await handleLostHeartbeat(status, err.response?.data)
-        return !lockLost && Boolean(lockToken)
+        return !lockLost && !effectiveReadOnly && !pageHidden && activeFileId === reqFileId && Boolean(lockToken)
       }
       if (lockExpiresAtMs > 0 && Date.now() >= lockExpiresAtMs) {
         await handleLostHeartbeat(409, null)
-        return !lockLost && Boolean(lockToken)
+        return !lockLost && !effectiveReadOnly && !pageHidden && activeFileId === reqFileId && Boolean(lockToken)
       }
-      return true
+      return !lockLost && !isStaleCheck()
     }
   }
 
-  async function executeSerializedSave(buffer, saveIds, saveFormat) {
+  async function executeSerializedSave(buffer, saveIds, saveFormat, batchDocEpoch) {
+    if (batchDocEpoch !== documentEpoch) {
+      finishSaveIds(saveIds, false, { error: 'Canceled by lock takeover' })
+      return
+    }
     if (effectiveReadOnly) {
       if (statusEl) statusEl.textContent = 'View-only — edits cannot be saved'
       finishSaveIds(saveIds, false, { error: 'Read-only session' })
@@ -1190,6 +1253,10 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     if (lostHeartbeatInFlight) {
       await lostHeartbeatInFlight
+    }
+    if (batchDocEpoch !== documentEpoch) {
+      finishSaveIds(saveIds, false, { error: 'Canceled by lock takeover' })
+      return
     }
     const crossFormatCopy = Boolean(saveFormat && saveFormat !== activeExt)
     let lockVerified = true
@@ -1204,6 +1271,10 @@ document.addEventListener('DOMContentLoaded', () => {
       currentSize !== null
     ) {
       lockVerified = await verifyLockBeforePut()
+    }
+    if (batchDocEpoch !== documentEpoch) {
+      finishSaveIds(saveIds, false, { error: 'Canceled by lock takeover' })
+      return
     }
     const missingLock = !activeFileId || !lockToken || !lockVerified
     const missingMeta = !currentEtag || currentSize === null
@@ -1230,6 +1301,10 @@ document.addEventListener('DOMContentLoaded', () => {
           buffer,
           crossFormatCopy ? saveFormat : null
         )
+        if (batchDocEpoch !== documentEpoch) {
+          finishSaveIds(saveIds, false, { error: 'Canceled by lock takeover' })
+          return
+        }
         await adoptCopyTarget(adopted)
         if (statusEl) {
           statusEl.textContent = wasMissingEtag
@@ -1249,16 +1324,26 @@ document.addEventListener('DOMContentLoaded', () => {
       }
       try {
         const preMeta = await fetchPropfindMeta(url)
+        if (batchDocEpoch !== documentEpoch) {
+          finishSaveIds(saveIds, false, { error: 'Canceled by lock takeover' })
+          return
+        }
         if (
-          preMeta.ok &&
-          ((preMeta.size !== null && preMeta.size !== currentSize) ||
-            (currentChecksums && preMeta.checksums !== currentChecksums))
+          !preMeta.ok ||
+          !preMeta.etag ||
+          preMeta.etag !== currentEtag ||
+          (preMeta.size !== null && preMeta.size !== currentSize) ||
+          (currentChecksums && preMeta.checksums !== currentChecksums)
         ) {
           const conflictErr = new Error('File changed on server')
           conflictErr.response = { status: 412 }
           throw conflictErr
         }
         const res = await axios.put(url, buffer, { headers })
+        if (batchDocEpoch !== documentEpoch) {
+          finishSaveIds(saveIds, false, { error: 'Canceled by lock takeover' })
+          return
+        }
         if (res.headers?.etag) {
           currentEtag = res.headers.etag
           currentChecksums = sha ? `SHA256:${sha}` : null
@@ -1276,9 +1361,17 @@ document.addEventListener('DOMContentLoaded', () => {
         if (statusEl) statusEl.textContent = 'Saved'
         finishSaveIds(saveIds, true, { name: activeRelativePath })
       } catch (err) {
+        if (batchDocEpoch !== documentEpoch) {
+          finishSaveIds(saveIds, false, { error: 'Canceled by lock takeover' })
+          return
+        }
         const httpStatus = err?.response?.status
         if (httpStatus === 412 || httpStatus === 423) {
           const shouldCopy = await promptConflictResolution({ status: httpStatus })
+          if (batchDocEpoch !== documentEpoch) {
+            finishSaveIds(saveIds, false, { error: 'Canceled by lock takeover' })
+            return
+          }
           if (!shouldCopy) {
             isDirty = true
             if (statusEl) statusEl.textContent = 'Save canceled — conflict unresolved'
@@ -1286,6 +1379,10 @@ document.addEventListener('DOMContentLoaded', () => {
             return
           }
           const adopted = await putCopySafely(activeRelativePath, buffer)
+          if (batchDocEpoch !== documentEpoch) {
+            finishSaveIds(saveIds, false, { error: 'Canceled by lock takeover' })
+            return
+          }
           await adoptCopyTarget(adopted)
           if (statusEl) {
             statusEl.textContent = `Conflict resolved — saved as copy: ${adopted.copyPath}`
@@ -1296,6 +1393,10 @@ document.addEventListener('DOMContentLoaded', () => {
         throw err
       }
     } catch (err) {
+      if (batchDocEpoch !== documentEpoch) {
+        finishSaveIds(saveIds, false, { error: 'Canceled by lock takeover' })
+        return
+      }
       isDirty = true
       const message = err?.response?.status
         ? `HTTP ${err.response.status}: ${err?.message || 'Save failed'}`
@@ -1310,15 +1411,14 @@ document.addEventListener('DOMContentLoaded', () => {
     saveQueueRunning = true
     refreshModeUi()
     try {
-      while (pendingSaveBatch) {
-        const batch = pendingSaveBatch
-        pendingSaveBatch = null
-        await executeSerializedSave(batch.buffer, batch.saveIds, batch.format)
+      while (pendingSaveQueue.length > 0) {
+        const batch = pendingSaveQueue.shift()
+        await executeSerializedSave(batch.buffer, batch.saveIds, batch.format, batch.documentEpoch)
       }
     } finally {
       saveQueueRunning = false
       refreshModeUi()
-      if (saveRequestPending && !effectiveReadOnly && loaded && !requestSaveInFlight) {
+      if (saveRequestPending && !effectiveReadOnly && loaded && !requestSaveInFlight && !takeOverInFlight) {
         const fmt = pendingSaveFormat
         saveRequestPending = false
         pendingSaveFormat = null
@@ -1328,7 +1428,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   function requestSaveFromFrame(explicitFormat = null) {
-    if (effectiveReadOnly || !loaded) return
+    if (effectiveReadOnly || !loaded || takeOverInFlight) return
     if (saveQueueRunning || requestSaveInFlight) {
       saveRequestPending = true
       if (explicitFormat) {
@@ -1349,13 +1449,13 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
-  function enqueueSavePayload(buffer, saveId, format) {
-    if (pendingSaveBatch) {
-      pendingSaveBatch.buffer = buffer
-      pendingSaveBatch.format = format
-      pendingSaveBatch.saveIds.push(saveId)
+  function enqueueSavePayload(buffer, saveId, format, batchDocEpoch) {
+    const tail = pendingSaveQueue[pendingSaveQueue.length - 1]
+    if (tail && tail.format === format && tail.documentEpoch === batchDocEpoch) {
+      tail.buffer = buffer
+      tail.saveIds.push(saveId)
     } else {
-      pendingSaveBatch = { buffer, saveIds: [saveId], format }
+      pendingSaveQueue.push({ buffer, saveIds: [saveId], format, documentEpoch: batchDocEpoch })
     }
     drainSaveQueue()
   }
@@ -1425,6 +1525,27 @@ document.addEventListener('DOMContentLoaded', () => {
           postToFrame('ocs:saved', { ok: false, saveId: data.saveId, error: 'Read-only session' })
           break
         }
+        if (!loaded || takeOverInFlight) {
+          if (statusEl) statusEl.textContent = 'Drawing is reloading — try saving again'
+          postToFrame('ocs:saved', {
+            ok: false,
+            saveId: data.saveId,
+            error: 'Drawing is reloading after lock takeover',
+          })
+          break
+        }
+        const saveSeq = parseSaveSeq(data.saveId)
+        if (saveSeq !== null && saveSeq < highestAcceptedSaveSeq) {
+          postToFrame('ocs:saved', {
+            ok: false,
+            saveId: data.saveId,
+            error: 'Superseded by a newer save',
+          })
+          break
+        }
+        if (saveSeq !== null) {
+          highestAcceptedSaveSeq = saveSeq
+        }
         const expectedFmt = activeExt === 'dwg' ? 'dwg' : 'dxf'
         const payloadExt = extractExtension(data.name)
         const formatValid = data.format === 'dxf' || data.format === 'dwg'
@@ -1437,7 +1558,7 @@ document.addEventListener('DOMContentLoaded', () => {
           postToFrame('ocs:saved', { ok: false, saveId: data.saveId, error: msg })
           break
         }
-        enqueueSavePayload(data.buffer, data.saveId, data.format)
+        enqueueSavePayload(data.buffer, data.saveId, data.format, documentEpoch)
         break
       }
       case 'ocs:error': {
@@ -1519,7 +1640,11 @@ document.addEventListener('DOMContentLoaded', () => {
   window.addEventListener('beforeunload', (e) => {
     if (
       !effectiveReadOnly &&
-      (isDirty || saveQueueRunning || requestSaveInFlight || saveRequestPending)
+      (isDirty ||
+        saveQueueRunning ||
+        pendingSaveQueue.length > 0 ||
+        requestSaveInFlight ||
+        saveRequestPending)
     ) {
       e.preventDefault()
       e.returnValue = ''

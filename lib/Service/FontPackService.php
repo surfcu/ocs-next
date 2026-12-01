@@ -234,6 +234,16 @@ class FontPackService {
                     ]);
                     return null;
                 }
+                $actualSha = $this->hashSimpleFileSha256($simpleFile);
+                if ($actualSha === null || !hash_equals($entry['sha256'], $actualSha)) {
+                    $this->logger->warning('Ignoring corrupted or hash-mismatched appdata font file', [
+                        'app' => Application::APP_ID,
+                        'file' => $fileName,
+                        'expectedSha256' => $entry['sha256'],
+                        'actualSha256' => $actualSha,
+                    ]);
+                    return null;
+                }
                 return [
                     'source' => 'appdata',
                     'file' => $simpleFile,
@@ -246,6 +256,25 @@ class FontPackService {
         }
 
         return null;
+    }
+
+    private function hashSimpleFileSha256(ISimpleFile $simpleFile): ?string {
+        $stream = null;
+        try {
+            $stream = $simpleFile->read();
+            if (!is_resource($stream)) {
+                return null;
+            }
+            $ctx = hash_init('sha256');
+            hash_update_stream($ctx, $stream);
+            return strtolower(hash_final($ctx));
+        } catch (\Throwable) {
+            return null;
+        } finally {
+            if (is_resource($stream)) {
+                @fclose($stream);
+            }
+        }
     }
 
     public function getDefaultBaseUrl(): string {
@@ -294,13 +323,106 @@ class FontPackService {
         }
 
         $host = strtolower(trim((string)$parts['host'], '[]'));
-        if ($this->isBlockedMetadataOrUnspecifiedIp($host)) {
+        $this->assertHostAllowed($host, $allowLocal);
+
+        return rtrim($trimmed, '/') . '/';
+    }
+
+    /**
+     * Validate an IP literal or DNS hostname against metadata/link-local/unspecified blocks
+     * (always enforced) and private/loopback/reserved ranges (enforced unless allow_local_remote_servers).
+     *
+     * @return list<string> Resolved IP addresses (empty if hostname could not be resolved during config save)
+     */
+    private function assertHostAllowed(string $host, bool $allowLocal): array {
+        $cleanHost = rtrim($host, '.');
+        if ($cleanHost === '' || $cleanHost === 'metadata.google.internal' || $cleanHost === 'metadata.goog') {
             throw new \InvalidArgumentException(
-                'Font source base URL must not target link-local or unspecified IP addresses.'
+                'Font source base URL must not target cloud metadata or unspecified hosts.'
             );
         }
 
-        return rtrim($trimmed, '/') . '/';
+        $ips = $this->resolveHostIps($cleanHost);
+        foreach ($ips as $ip) {
+            if ($this->isBlockedMetadataOrUnspecifiedIp($ip)) {
+                throw new \InvalidArgumentException(
+                    'Font source base URL must not target link-local or unspecified IP addresses.'
+                );
+            }
+            if (!$allowLocal && $this->isPrivateOrReservedIp($ip)) {
+                throw new \InvalidArgumentException(
+                    'Font source base URL must target a public host unless allow_local_remote_servers is enabled.'
+                );
+            }
+        }
+
+        return $ips;
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function resolveHostIps(string $host): array {
+        $stripped = $host;
+        $zonePos = strpos($stripped, '%');
+        if ($zonePos !== false) {
+            $stripped = substr($stripped, 0, $zonePos);
+        }
+        if (@inet_pton($stripped) !== false) {
+            return [$stripped];
+        }
+
+        $ips = [];
+        $records = @dns_get_record($host, DNS_A | DNS_AAAA);
+        if (is_array($records)) {
+            foreach ($records as $record) {
+                if (isset($record['ip']) && is_string($record['ip'])) {
+                    $ips[$record['ip']] = true;
+                }
+                if (isset($record['ipv6']) && is_string($record['ipv6'])) {
+                    $ips[$record['ipv6']] = true;
+                }
+            }
+        }
+        if ($ips === []) {
+            $fallback = @gethostbynamel($host);
+            if (is_array($fallback)) {
+                foreach ($fallback as $ip) {
+                    if (is_string($ip) && @inet_pton($ip) !== false) {
+                        $ips[$ip] = true;
+                    }
+                }
+            }
+        }
+
+        return array_keys($ips);
+    }
+
+    private function isPrivateOrReservedIp(string $ip): bool {
+        if ($this->isBlockedMetadataOrUnspecifiedIp($ip)) {
+            return true;
+        }
+        $zonePos = strpos($ip, '%');
+        if ($zonePos !== false) {
+            $ip = substr($ip, 0, $zonePos);
+        }
+        $bin = @inet_pton($ip);
+        if ($bin === false) {
+            return true;
+        }
+        $normalized = $ip;
+        if (strlen($bin) === 16 && substr($bin, 0, 10) === str_repeat("\x00", 10)
+            && (substr($bin, 10, 2) === "\xff\xff" || substr($bin, 10, 2) === "\x00\x00")) {
+            $mapped = @inet_ntop(substr($bin, 12, 4));
+            if (is_string($mapped)) {
+                $normalized = $mapped;
+            }
+        }
+        return filter_var(
+            $normalized,
+            FILTER_VALIDATE_IP,
+            FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE
+        ) === false;
     }
 
     private function isBlockedMetadataOrUnspecifiedIp(string $host): bool {
@@ -444,7 +566,8 @@ class FontPackService {
     }
 
     /**
-     * Download, verify (size + font header + SHA-256), and atomically commit all fonts in a pack into IAppData.
+     * Download, verify (size + font header + SHA-256), and commit all fonts in a pack into IAppData
+     * (with best-effort rollback of newly created files if a multi-font commit fails partway).
      *
      * @return array<string, mixed>
      */
@@ -470,6 +593,42 @@ class FontPackService {
                 Http::STATUS_BAD_REQUEST,
                 $e
             );
+        }
+
+        $allowLocal = $this->systemConfig->getSystemValueBool('allow_local_remote_servers', false);
+        $baseParts = parse_url($baseUrl);
+        $baseHost = strtolower(trim((string)($baseParts['host'] ?? ''), '[]'));
+        $baseScheme = strtolower((string)($baseParts['scheme'] ?? 'https'));
+        $basePort = isset($baseParts['port'])
+            ? (int)$baseParts['port']
+            : ($baseScheme === 'http' ? 80 : 443);
+
+        $curlOptions = [];
+        $hasProxy = trim($this->systemConfig->getSystemValueString('proxy', '')) !== '';
+        try {
+            $resolvedIps = $this->assertHostAllowed($baseHost, $allowLocal);
+        } catch (\InvalidArgumentException $e) {
+            throw new FontPackException(
+                $e->getMessage(),
+                'invalid_base_url',
+                Http::STATUS_BAD_REQUEST,
+                $e
+            );
+        }
+        // Pin validated DNS answers for non-IP hostnames (when no proxy is configured) to prevent DNS rebinding.
+        if (!$hasProxy && @inet_pton($baseHost) === false) {
+            if ($resolvedIps === []) {
+                throw new FontPackException(
+                    "Could not resolve font source host '{$baseHost}'.",
+                    'download_failed',
+                    Http::STATUS_BAD_GATEWAY
+                );
+            }
+            if (defined('CURLOPT_RESOLVE')) {
+                $curlOptions[\CURLOPT_RESOLVE] = [
+                    sprintf('%s:%d:%s', $baseHost, $basePort, implode(',', $resolvedIps)),
+                ];
+            }
         }
 
         $client = $this->clientService->newClient();
@@ -510,7 +669,7 @@ class FontPackService {
                 $abortStatus = Http::STATUS_UNPROCESSABLE_ENTITY;
 
                 try {
-                    $response = $client->get($url, [
+                    $requestOptions = [
                         'sink' => $tmpPath,
                         'timeout' => 90,
                         'connect_timeout' => 15,
@@ -565,7 +724,11 @@ class FontPackService {
                                 throw new \RuntimeException($abortMessage);
                             }
                         },
-                    ]);
+                    ];
+                    if ($curlOptions !== []) {
+                        $requestOptions['curl'] = $curlOptions;
+                    }
+                    $response = $client->get($url, $requestOptions);
                 } catch (\Throwable $e) {
                     if ($abortCode !== null) {
                         throw new FontPackException(
@@ -640,33 +803,49 @@ class FontPackService {
             }
 
             $folder = $this->getOrCreateFontsFolder();
-            foreach ($verifiedFiles as $verified) {
-                $stream = @fopen($verified['tmpPath'], 'rb');
-                if ($stream === false) {
-                    throw new FontPackException(
-                        "Failed to open verified temp file for {$verified['fileName']}.",
-                        'storage_failed',
-                        Http::STATUS_INTERNAL_SERVER_ERROR
-                    );
-                }
-                try {
-                    if ($folder->fileExists($verified['fileName'])) {
-                        $folder->getFile($verified['fileName'])->putContent($stream);
-                    } else {
-                        $folder->newFile($verified['fileName'], $stream);
+            /** @var list<string> $newlyCreated */
+            $newlyCreated = [];
+            try {
+                foreach ($verifiedFiles as $verified) {
+                    $stream = @fopen($verified['tmpPath'], 'rb');
+                    if ($stream === false) {
+                        throw new FontPackException(
+                            "Failed to open verified temp file for {$verified['fileName']}.",
+                            'storage_failed',
+                            Http::STATUS_INTERNAL_SERVER_ERROR
+                        );
                     }
-                } catch (\Throwable $e) {
-                    throw new FontPackException(
-                        "Failed to store {$verified['fileName']} in Nextcloud appdata: {$e->getMessage()}",
-                        'storage_failed',
-                        Http::STATUS_INTERNAL_SERVER_ERROR,
-                        $e
-                    );
-                } finally {
-                    if (is_resource($stream)) {
-                        fclose($stream);
+                    try {
+                        if ($folder->fileExists($verified['fileName'])) {
+                            $folder->getFile($verified['fileName'])->putContent($stream);
+                        } else {
+                            $folder->newFile($verified['fileName'], $stream);
+                            $newlyCreated[] = $verified['fileName'];
+                        }
+                    } catch (\Throwable $e) {
+                        throw new FontPackException(
+                            "Failed to store {$verified['fileName']} in Nextcloud appdata: {$e->getMessage()}",
+                            'storage_failed',
+                            Http::STATUS_INTERNAL_SERVER_ERROR,
+                            $e
+                        );
+                    } finally {
+                        if (is_resource($stream)) {
+                            fclose($stream);
+                        }
                     }
                 }
+            } catch (\Throwable $commitError) {
+                foreach ($newlyCreated as $createdName) {
+                    try {
+                        if ($folder->fileExists($createdName)) {
+                            $folder->getFile($createdName)->delete();
+                        }
+                    } catch (\Throwable) {
+                        // Best-effort rollback of partial multi-font commit
+                    }
+                }
+                throw $commitError;
             }
         } finally {
             foreach ($tempPaths as $tmpPath) {

@@ -344,7 +344,28 @@ function openNewDxfDialog(context, content) {
         body: JSON.stringify({ dir, name: fileName }),
       })
       const data = await res.json().catch(() => ({}))
-      if (!res.ok || !data?.editUrl) {
+      const createdFileId = Number(data?.fileId)
+      let targetEditUrl = null
+      if (Number.isSafeInteger(createdFileId) && createdFileId > 0) {
+        targetEditUrl = generateUrl('/apps/opencadstudio/edit/{fileId}', { fileId: createdFileId })
+      } else if (typeof data?.editUrl === 'string' && data.editUrl.length > 0) {
+        try {
+          const origin =
+            typeof window !== 'undefined' && window.location?.origin
+              ? window.location.origin
+              : 'http://localhost'
+          const parsed = new URL(data.editUrl, origin)
+          if (
+            parsed.origin === origin &&
+            /\/apps\/opencadstudio\/edit\/\d+(?:[/?#]|$)/.test(parsed.pathname)
+          ) {
+            targetEditUrl = parsed.pathname + parsed.search + parsed.hash
+          }
+        } catch {
+          targetEditUrl = null
+        }
+      }
+      if (!res.ok || !targetEditUrl) {
         const msg =
           data?.message || data?.error || `Failed to create DXF drawing (HTTP ${res.status})`
         submitting = false
@@ -358,7 +379,7 @@ function openNewDxfDialog(context, content) {
       }
       clearFocusTimer()
       document.removeEventListener('keydown', onDocumentKeyDown)
-      window.location.href = data.editUrl
+      window.location.href = targetEditUrl
     } catch (err) {
       console.error('[opencadstudio] New DXF creation error:', err)
       submitting = false

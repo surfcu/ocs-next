@@ -2437,6 +2437,233 @@ async function main() {
     }
     pass('Test H: large-drawing gate, deferred iframe load, Ctrl+S isolation, save-watchdog, L5 lock release, and missing-ETag copy fallback passed')
 
+    // Test I: Concurrency & conflict hardening (S2-F01, S2-F02, S2-F03, S2-F04)
+    const iSsr = await adminClient.getEditorSsr(dxfId)
+    const iTab = await mountEditorHost({
+      client: adminClient,
+      ssr: iSsr,
+      editorHostCode,
+      sessionStorageMap: new Map(),
+      broadcastChannelHub: bcHub,
+    })
+    try {
+      iTab.dispatchFromFrame({ type: 'ocs:ready', version: '2026.48' })
+      const iOpen1 = await waitFor(
+        () => iTab.outboundMessages.find((m) => m.type === 'ocs:open'),
+        'Test I initial ocs:open'
+      )
+      assert.equal(iOpen1.readOnly, false)
+      iTab.dispatchFromFrame({ type: 'ocs:loaded', name: iOpen1.name, readOnly: false })
+
+      // I1 (S2-F01): Out-of-order lower numeric saveId must be rejected cleanly
+      await new Promise((r) => setTimeout(r, 1100))
+      const newerBytes = Buffer.concat([origDxfBytes, Buffer.from('\n999\nSAVE_SEQ_10\n')])
+      const staleBytes = Buffer.concat([origDxfBytes, Buffer.from('\n999\nSAVE_SEQ_09_STALE\n')])
+      iTab.dispatchFromFrame({
+        type: 'ocs:save',
+        saveId: 'save-10',
+        name: 'viewport_associations.dxf',
+        format: 'dxf',
+        buffer: newerBytes,
+      })
+      const ack10 = await waitFor(
+        () => iTab.outboundMessages.find((m) => m.type === 'ocs:saved' && m.saveId === 'save-10'),
+        'Test I1 save-10 ack'
+      )
+      assert.equal(ack10.ok, true)
+
+      const idxBeforeStale9 = iTab.fetchHistory.length
+      iTab.dispatchFromFrame({
+        type: 'ocs:save',
+        saveId: 'save-9',
+        name: 'viewport_associations.dxf',
+        format: 'dxf',
+        buffer: staleBytes,
+      })
+      const ack9 = await waitFor(
+        () => iTab.outboundMessages.find((m) => m.type === 'ocs:saved' && m.saveId === 'save-9'),
+        'Test I1 stale save-9 rejection'
+      )
+      assert.equal(ack9.ok, false)
+      assert.match(ack9.error || '', /superseded/i)
+      assert.equal(
+        iTab.fetchHistory.slice(idxBeforeStale9).some((r) => r.method === 'PUT'),
+        false,
+        'Stale lower saveId must NOT trigger any WebDAV PUT'
+      )
+
+      // I2 (S2-F03): Pre-PUT PROPFIND failure must fail closed with conflict modal (no blind PUT)
+      const idxBeforePropfindFail = iTab.fetchHistory.length
+      iTab.setFetchInterceptor(async ({ method }) => {
+        if (method === 'PROPFIND') {
+          return new Response('', { status: 500 })
+        }
+        return null
+      })
+      iTab.dispatchFromFrame({
+        type: 'ocs:save',
+        saveId: 'save-11',
+        name: 'viewport_associations.dxf',
+        format: 'dxf',
+        buffer: newerBytes,
+      })
+      await waitFor(
+        () => iTab.els['ocs-conflict-modal'].hidden === false,
+        'Test I2 conflict modal on pre-PUT PROPFIND failure'
+      )
+      assert.equal(
+        iTab.fetchHistory.slice(idxBeforePropfindFail).some((r) => r.method === 'PUT'),
+        false,
+        'Failed pre-PUT PROPFIND must NOT issue an in-place PUT'
+      )
+      await iTab.els['ocs-conflict-cancel-btn'].click()
+      const ack11 = await waitFor(
+        () => iTab.outboundMessages.find((m) => m.type === 'ocs:saved' && m.saveId === 'save-11'),
+        'Test I2 canceled conflict ack'
+      )
+      assert.equal(ack11.ok, false)
+      iTab.setFetchInterceptor(null)
+
+      // I3 (S2-F02): Pre-takeover ocs:save during lock takeover reload must be rejected and never overwrite server file
+      const stealRes = await adminClient.fetch(`/index.php/apps/opencadstudio/lock/${dxfId}/acquire`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', requesttoken: adminClient.requestToken },
+        body: JSON.stringify({ tabId: 'test-i-other-tab', force: true }),
+      })
+      assert.equal(stealRes.status, 200)
+      const stealJson = await stealRes.json()
+      assert.equal(stealJson.acquired, true)
+
+      // Heartbeat notices same-user other-tab steal -> Copy-only (Lock lost) with Take over enabled
+      await iTab.fireHeartbeatTick()
+      await waitFor(
+        () =>
+          iTab.els['ocs-mode-badge'].textContent === 'Copy-only (Lock lost)' &&
+          iTab.els['ocs-takeover-btn'].hidden === false,
+        'Test I3 Copy-only (Lock lost) with takeover enabled'
+      )
+
+      const serverLatestBytes = Buffer.concat([origDxfBytes, Buffer.from('\n999\nSERVER_AFTER_STEAL\n')])
+      const putLatest = await adminClient.davFetch(dxfMeta.davPath, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: serverLatestBytes,
+      })
+      assert(putLatest.ok, `Test I3 server update failed: HTTP ${putLatest.status}`)
+      await putLatest.arrayBuffer()
+
+      // Pause takeover's drawing GET so we can emit a stale pre-takeover ocs:save mid-reload
+      let releaseTakeoverGet = null
+      const takeoverGetStarted = new Promise((resolve) => {
+        iTab.setFetchInterceptor(async ({ method, url }) => {
+          if (method === 'GET' && url.includes('/remote.php/dav/files/')) {
+            resolve()
+            await new Promise((r) => {
+              releaseTakeoverGet = r
+            })
+          }
+          return null
+        })
+      })
+      const opensBeforeTakeover = iTab.outboundMessages.filter((m) => m.type === 'ocs:open').length
+      iTab.els['ocs-takeover-btn'].click()
+      await takeoverGetStarted
+
+      // Emit pre-takeover ocs:save while takeover reload is in flight (loaded === false)
+      iTab.dispatchFromFrame({
+        type: 'ocs:save',
+        saveId: 'save-12',
+        name: 'viewport_associations.dxf',
+        format: 'dxf',
+        buffer: staleBytes,
+      })
+      const preTakeoverAck = await waitFor(
+        () => iTab.outboundMessages.find((m) => m.type === 'ocs:saved' && m.saveId === 'save-12'),
+        'Test I3 pre-takeover save rejection'
+      )
+      assert.equal(preTakeoverAck.ok, false)
+
+      releaseTakeoverGet()
+      iTab.setFetchInterceptor(null)
+      await waitFor(
+        () => iTab.outboundMessages.filter((m) => m.type === 'ocs:open').length > opensBeforeTakeover,
+        'Test I3 post-takeover ocs:open'
+      )
+      // Still not loaded -> a late pre-takeover ocs:save before ocs:loaded must also be rejected
+      iTab.dispatchFromFrame({
+        type: 'ocs:save',
+        saveId: 'save-13',
+        name: 'viewport_associations.dxf',
+        format: 'dxf',
+        buffer: staleBytes,
+      })
+      const preLoadedAck = await waitFor(
+        () => iTab.outboundMessages.find((m) => m.type === 'ocs:saved' && m.saveId === 'save-13'),
+        'Test I3 pre-loaded save rejection'
+      )
+      assert.equal(preLoadedAck.ok, false)
+
+      const verifyServerRes = await adminClient.davFetch(dxfMeta.davPath)
+      const verifyServerBuf = Buffer.from(await verifyServerRes.arrayBuffer())
+      assert.equal(
+        verifyServerBuf.equals(serverLatestBytes),
+        true,
+        'Pre-takeover ocs:save must NEVER overwrite post-takeover server drawing'
+      )
+      iTab.dispatchFromFrame({ type: 'ocs:loaded', name: 'viewport_associations.dxf', readOnly: false })
+
+      // I4 (S2-F04): Delayed 409 heartbeat from old file must NOT clobber newly adopted copy's lock
+      let releaseDelayedHb = null
+      const hbStarted = new Promise((resolve) => {
+        iTab.setFetchInterceptor(async ({ method, url }) => {
+          if (method === 'POST' && url.includes(`/lock/${dxfId}/heartbeat`)) {
+            resolve()
+            await new Promise((r) => {
+              releaseDelayedHb = r
+            })
+            return new Response(JSON.stringify({ ok: false, error: 'Lock expired' }), {
+              status: 409,
+              headers: { 'Content-Type': 'application/json' },
+            })
+          }
+          return null
+        })
+      })
+      const hbPromise = iTab.fireHeartbeatTick()
+      await hbStarted
+
+      // While old-file heartbeat is pending, Save as copy -> adoptCopyTarget acquires lock on the new copy
+      iTab.els['ocs-save-as-copy'].checked = true
+      iTab.dispatchFromFrame({
+        type: 'ocs:save',
+        saveId: 'save-14',
+        name: 'viewport_associations.dxf',
+        format: 'dxf',
+        buffer: serverLatestBytes,
+      })
+      const adoptedCopyAck = await waitFor(
+        () => iTab.outboundMessages.find((m) => m.type === 'ocs:saved' && m.saveId === 'save-14'),
+        'Test I4 copy adoption ack'
+      )
+      assert.equal(adoptedCopyAck.ok, true)
+      createdCopiesToDelete.push(adoptedCopyAck.name)
+      assert.equal(iTab.els['ocs-mode-badge'].textContent, 'Editable')
+
+      // Now deliver the delayed 409 from the OLD file's heartbeat
+      releaseDelayedHb()
+      await hbPromise
+      iTab.setFetchInterceptor(null)
+      assert.equal(
+        iTab.els['ocs-mode-badge'].textContent,
+        'Editable',
+        'Delayed 409 heartbeat from superseded file must NOT clobber adopted copy lock'
+      )
+      await iTab.triggerPageHide()
+    } finally {
+      iTab.destroy()
+    }
+    pass('Test I: stale saveId rejection (S2-F01), pre-PUT PROPFIND fail-closed (S2-F03), pre-takeover save guard (S2-F02), and stale heartbeat isolation (S2-F04) passed')
+
     console.log('ALL FRONTEND HOST LIVE INTEGRATION TESTS PASSED')
   } finally {
     await tab1?.triggerPageHide().catch(() => {})

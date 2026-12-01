@@ -14,6 +14,7 @@ OCS_REPO="${OCS_REPO:-https://github.com/surfcu/OpenCADStudio.git}"
 # Pin this to a concrete release tag or commit SHA!
 DEFAULT_OCS_REF="6373177bb22c460ad73211db601412006b17edfc"
 OCS_REF="${OCS_REF:-${DEFAULT_OCS_REF}}"
+EXPLICIT_EXPECTED_COMMIT="${OCS_EXPECTED_COMMIT:-}"
 OCS_EXPECTED_COMMIT="${OCS_EXPECTED_COMMIT:-6373177bb22c460ad73211db601412006b17edfc}"
 OCS_FORCE_FETCH="${OCS_FORCE_FETCH:-0}"
 OCS_FORCE_BUILD="${OCS_FORCE_BUILD:-0}"
@@ -71,7 +72,7 @@ if [[ "${OCS_FORCE_BUILD}" != "1" ]] \
     ACTUAL_PROFILE="$(tr '\n' ' ' < "${TRUNK_OUT}/.ocs-build-profile" | sed 's/ $//')"
     HEAD_COMMIT="$(git -C "${VENDOR_DIR}" rev-parse --verify HEAD 2>/dev/null || true)"
     TARGET_COMMIT="$(git -C "${VENDOR_DIR}" rev-parse --verify "${OCS_REF}^{commit}" 2>/dev/null || true)"
-    if [[ "${OCS_REF}" == "${DEFAULT_OCS_REF}" && -n "${OCS_EXPECTED_COMMIT}" && "${TARGET_COMMIT}" != "${OCS_EXPECTED_COMMIT}" ]]; then
+    if [[ ("${OCS_REF}" == "${DEFAULT_OCS_REF}" || -n "${EXPLICIT_EXPECTED_COMMIT}") && -n "${OCS_EXPECTED_COMMIT}" && "${TARGET_COMMIT}" != "${OCS_EXPECTED_COMMIT}" ]]; then
         echo "Error: OCS_REF '${OCS_REF}' resolved to '${TARGET_COMMIT}', expected '${OCS_EXPECTED_COMMIT}'." >&2
         exit 1
     fi
@@ -127,7 +128,7 @@ if (( REUSE_EXISTING == 0 )); then
     git -C "${VENDOR_DIR}" clean -fd
     git -C "${VENDOR_DIR}" checkout --force "${OCS_REF}"
     CHECKED_COMMIT="$(git -C "${VENDOR_DIR}" rev-parse --verify HEAD)"
-    if [[ "${OCS_REF}" == "${DEFAULT_OCS_REF}" && -n "${OCS_EXPECTED_COMMIT}" && "${CHECKED_COMMIT}" != "${OCS_EXPECTED_COMMIT}" ]]; then
+    if [[ ("${OCS_REF}" == "${DEFAULT_OCS_REF}" || -n "${EXPLICIT_EXPECTED_COMMIT}") && -n "${OCS_EXPECTED_COMMIT}" && "${CHECKED_COMMIT}" != "${OCS_EXPECTED_COMMIT}" ]]; then
         echo "Error: Checked-out OCS_REF '${OCS_REF}' is commit '${CHECKED_COMMIT}', expected '${OCS_EXPECTED_COMMIT}'." >&2
         exit 1
     fi
