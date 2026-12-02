@@ -192,7 +192,16 @@ class FontPackService {
     /**
      * @return array{source: string, path?: string, file?: ISimpleFile, size: int, sha256: string}|null
      */
-    public function resolveFontForServing(string $fileName): ?array {
+    /**
+     * Resolve a catalog-allowlisted font for serving.
+     * When $verifyAndStreamAppData is false (used for If-None-Match 304 checks), avoids
+     * reading appdata body bytes while still verifying existence and byte length.
+     * When true, reads appdata bytes in a single pass into a SHA-256-verified stream
+     * (never double-reading object storage and immune to 1-second mtime/ETag collisions).
+     *
+     * @return array{source: string, path?: string, file?: ISimpleFile, stream?: resource, size: int, sha256: string}|null
+     */
+    public function resolveFontForServing(string $fileName, bool $verifyAndStreamAppData = true): ?array {
         $entry = $this->getFontEntryByFilename($fileName);
         if ($entry === null) {
             return null;
@@ -234,19 +243,27 @@ class FontPackService {
                     ]);
                     return null;
                 }
-                $actualSha = $this->hashSimpleFileSha256($simpleFile);
-                if ($actualSha === null || !hash_equals($entry['sha256'], $actualSha)) {
+                if (!$verifyAndStreamAppData) {
+                    return [
+                        'source' => 'appdata',
+                        'file' => $simpleFile,
+                        'size' => $actualSize,
+                        'sha256' => $entry['sha256'],
+                    ];
+                }
+                $verifiedStream = $this->openVerifiedSimpleFileStream($simpleFile, $entry['size'], $entry['sha256']);
+                if ($verifiedStream === null) {
                     $this->logger->warning('Ignoring corrupted or hash-mismatched appdata font file', [
                         'app' => Application::APP_ID,
                         'file' => $fileName,
                         'expectedSha256' => $entry['sha256'],
-                        'actualSha256' => $actualSha,
                     ]);
                     return null;
                 }
                 return [
                     'source' => 'appdata',
                     'file' => $simpleFile,
+                    'stream' => $verifiedStream,
                     'size' => $actualSize,
                     'sha256' => $entry['sha256'],
                 ];
@@ -258,21 +275,67 @@ class FontPackService {
         return null;
     }
 
-    private function hashSimpleFileSha256(ISimpleFile $simpleFile): ?string {
-        $stream = null;
+    /**
+     * Single-pass read of an appdata font into a 2 MiB-capped php://temp stream while
+     * verifying exact byte length and SHA-256 digest (prevents double-reading S3/object storage).
+     *
+     * @return resource|null
+     */
+    private function openVerifiedSimpleFileStream(ISimpleFile $simpleFile, int $expectedSize, string $expectedSha) {
+        $src = null;
+        $buf = null;
         try {
-            $stream = $simpleFile->read();
-            if (!is_resource($stream)) {
+            $src = $simpleFile->read();
+            if (!is_resource($src)) {
+                return null;
+            }
+            $buf = fopen('php://temp/maxmemory:2097152', 'w+b');
+            if (!is_resource($buf)) {
                 return null;
             }
             $ctx = hash_init('sha256');
-            hash_update_stream($ctx, $stream);
-            return strtolower(hash_final($ctx));
+            $total = 0;
+            while (!feof($src)) {
+                $chunk = fread($src, 65536);
+                if ($chunk === false) {
+                    @fclose($buf);
+                    return null;
+                }
+                $len = strlen($chunk);
+                if ($len === 0) {
+                    continue;
+                }
+                $total += $len;
+                if ($total > $expectedSize) {
+                    @fclose($buf);
+                    return null;
+                }
+                hash_update($ctx, $chunk);
+                $written = fwrite($buf, $chunk);
+                if ($written !== $len) {
+                    @fclose($buf);
+                    return null;
+                }
+            }
+            if ($total !== $expectedSize) {
+                @fclose($buf);
+                return null;
+            }
+            $actualSha = strtolower(hash_final($ctx));
+            if (!hash_equals($expectedSha, $actualSha)) {
+                @fclose($buf);
+                return null;
+            }
+            rewind($buf);
+            return $buf;
         } catch (\Throwable) {
+            if (is_resource($buf)) {
+                @fclose($buf);
+            }
             return null;
         } finally {
-            if (is_resource($stream)) {
-                @fclose($stream);
+            if (is_resource($src)) {
+                @fclose($src);
             }
         }
     }
@@ -398,6 +461,29 @@ class FontPackService {
         return array_keys($ips);
     }
 
+    private function extractEmbeddedIpv4(string $bin16): ?string {
+        // ::1 is IPv6 loopback, never IPv4-compatible 0.0.0.1.
+        if ($bin16 === str_repeat("\x00", 15) . "\x01") {
+            return null;
+        }
+        // IPv4-mapped (::ffff:a.b.c.d) or deprecated IPv4-compatible (::a.b.c.d)
+        if (
+            substr($bin16, 0, 10) === str_repeat("\x00", 10)
+            && (substr($bin16, 10, 2) === "\xff\xff" || substr($bin16, 10, 2) === "\x00\x00")
+        ) {
+            return substr($bin16, 12, 4);
+        }
+        // NAT64 well-known prefix (64:ff9b::/96)
+        if (substr($bin16, 0, 12) === "\x00\x64\xff\x9b" . str_repeat("\x00", 8)) {
+            return substr($bin16, 12, 4);
+        }
+        // 6to4 (2002::/16 embeds IPv4 in bytes 2..5)
+        if (substr($bin16, 0, 2) === "\x20\x02") {
+            return substr($bin16, 2, 4);
+        }
+        return null;
+    }
+
     private function isPrivateOrReservedIp(string $ip): bool {
         if ($this->isBlockedMetadataOrUnspecifiedIp($ip)) {
             return true;
@@ -411,11 +497,13 @@ class FontPackService {
             return true;
         }
         $normalized = $ip;
-        if (strlen($bin) === 16 && substr($bin, 0, 10) === str_repeat("\x00", 10)
-            && (substr($bin, 10, 2) === "\xff\xff" || substr($bin, 10, 2) === "\x00\x00")) {
-            $mapped = @inet_ntop(substr($bin, 12, 4));
-            if (is_string($mapped)) {
-                $normalized = $mapped;
+        if (strlen($bin) === 16) {
+            $embeddedV4 = $this->extractEmbeddedIpv4($bin);
+            if ($embeddedV4 !== null) {
+                $mapped = @inet_ntop($embeddedV4);
+                if (is_string($mapped)) {
+                    $normalized = $mapped;
+                }
             }
         }
         return filter_var(
@@ -438,13 +526,17 @@ class FontPackService {
             if ($bin === str_repeat("\x00", 16)) {
                 return true;
             }
+            // ::1 is IPv6 loopback (allowed when allow_local_remote_servers=true; blocked by isPrivateOrReservedIp otherwise).
+            if ($bin === str_repeat("\x00", 15) . "\x01") {
+                return false;
+            }
             // fe80::/10 link-local (including Azure/AWS/GCP IPv6 metadata / link-local)
             if (ord($bin[0]) === 0xFE && (ord($bin[1]) & 0xC0) === 0x80) {
                 return true;
             }
-            // IPv4-mapped (::ffff:a.b.c.d) or IPv4-compatible (::a.b.c.d)
-            if (substr($bin, 0, 10) === str_repeat("\x00", 10) && (substr($bin, 10, 2) === "\xff\xff" || substr($bin, 10, 2) === "\x00\x00")) {
-                $bin = substr($bin, 12, 4);
+            $embeddedV4 = $this->extractEmbeddedIpv4($bin);
+            if ($embeddedV4 !== null) {
+                $bin = $embeddedV4;
             } else {
                 return false;
             }
@@ -669,11 +761,51 @@ class FontPackService {
                 $abortStatus = Http::STATUS_UNPROCESSABLE_ENTITY;
 
                 try {
+                    $perRequestCurl = $curlOptions;
+                    if (defined('CURLOPT_MAXFILESIZE_LARGE')) {
+                        $perRequestCurl[\CURLOPT_MAXFILESIZE_LARGE] = $expectedSize;
+                    } elseif (defined('CURLOPT_MAXFILESIZE')) {
+                        $perRequestCurl[\CURLOPT_MAXFILESIZE] = $expectedSize;
+                    }
+                    if (defined('CURLOPT_NOPROGRESS') && defined('CURLOPT_PROGRESSFUNCTION')) {
+                        $perRequestCurl[\CURLOPT_NOPROGRESS] = false;
+                        $perRequestCurl[\CURLOPT_PROGRESSFUNCTION] = static function (
+                            $resource,
+                            $downloadTotal,
+                            $downloadedBytes
+                        ) use (
+                            $fileName,
+                            $expectedSize,
+                            &$abortCode,
+                            &$abortMessage,
+                            &$abortStatus
+                        ): int {
+                            $total = (int)$downloadTotal;
+                            $downloaded = (int)$downloadedBytes;
+                            if (($total > 0 && $total > $expectedSize) || $downloaded > $expectedSize) {
+                                $abortCode = 'size_mismatch';
+                                $abortStatus = Http::STATUS_UNPROCESSABLE_ENTITY;
+                                $abortMessage = sprintf(
+                                    'Download exceeded expected size for %s (expected %d bytes).',
+                                    $fileName,
+                                    $expectedSize
+                                );
+                                // Returning non-zero immediately aborts libcurl transfer (CURLE_ABORTED_BY_CALLBACK).
+                                return 1;
+                            }
+                            return 0;
+                        };
+                    }
+
                     $requestOptions = [
                         'sink' => $tmpPath,
                         'timeout' => 90,
                         'connect_timeout' => 15,
                         'allow_redirects' => false,
+                        'headers' => [
+                            // Request uncompressed bytes so Content-Length and byte caps match the raw .ttf size.
+                            'Accept-Encoding' => 'identity',
+                        ],
                         'on_headers' => static function ($headerResponse) use (
                             $fileName,
                             $expectedSize,
@@ -704,29 +836,9 @@ class FontPackService {
                                 }
                             }
                         },
-                        'progress' => static function ($downloadTotal, $downloadedBytes) use (
-                            $fileName,
-                            $expectedSize,
-                            &$abortCode,
-                            &$abortMessage,
-                            &$abortStatus
-                        ): void {
-                            $total = (int)$downloadTotal;
-                            $downloaded = (int)$downloadedBytes;
-                            if (($total > 0 && $total > $expectedSize) || $downloaded > $expectedSize) {
-                                $abortCode = 'size_mismatch';
-                                $abortStatus = Http::STATUS_UNPROCESSABLE_ENTITY;
-                                $abortMessage = sprintf(
-                                    'Download exceeded expected size for %s (expected %d bytes).',
-                                    $fileName,
-                                    $expectedSize
-                                );
-                                throw new \RuntimeException($abortMessage);
-                            }
-                        },
                     ];
-                    if ($curlOptions !== []) {
-                        $requestOptions['curl'] = $curlOptions;
+                    if ($perRequestCurl !== []) {
+                        $requestOptions['curl'] = $perRequestCurl;
                     }
                     $response = $client->get($url, $requestOptions);
                 } catch (\Throwable $e) {
@@ -735,6 +847,18 @@ class FontPackService {
                             (string)$abortMessage,
                             $abortCode,
                             $abortStatus,
+                            $e
+                        );
+                    }
+                    if (str_contains($e->getMessage(), 'cURL error 63')) {
+                        throw new FontPackException(
+                            sprintf(
+                                'Download exceeded expected size for %s (expected %d bytes).',
+                                $fileName,
+                                $expectedSize
+                            ),
+                            'size_mismatch',
+                            Http::STATUS_UNPROCESSABLE_ENTITY,
                             $e
                         );
                     }

@@ -149,7 +149,7 @@ RUN curl -fsSL "${ODA_DEB_URL}" -o /tmp/oda.deb && \
 
 RUN python3 -m venv /opt/venv && \
     /opt/venv/bin/pip install --no-cache-dir --upgrade pip && \
-    /opt/venv/bin/pip install --no-cache-dir ezdxf
+    /opt/venv/bin/pip install --no-cache-dir "ezdxf==1.4.5"
 
 ENV PATH="/opt/venv/bin:${PATH}"
 WORKDIR /work
@@ -163,6 +163,7 @@ mkdir -p \
   "${WORKDIR}/stage_a_dxf" \
   "${WORKDIR}/stage_b_out" \
   "${WORKDIR}/stage_c_dxf" \
+  "${WORKDIR}/stage_c_dxf_raw" \
   "${WORKDIR}/stage_c_dwg" \
   "${WORKDIR}/harness"
 
@@ -413,11 +414,16 @@ from ezdxf import recover
 stage_b = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 stage_a_dxf = pathlib.Path(sys.argv[2])
 stage_c_dxf = pathlib.Path(sys.argv[3])
-stage_c_dwg = pathlib.Path(sys.argv[4])
-stage_b_out = pathlib.Path(sys.argv[5])
-report_out = pathlib.Path(sys.argv[6])
+stage_c_dxf_raw = pathlib.Path(sys.argv[4])
+stage_c_dwg = pathlib.Path(sys.argv[5])
+stage_b_out = pathlib.Path(sys.argv[6])
+report_out = pathlib.Path(sys.argv[7])
 
-err_files = sorted(list(stage_c_dxf.glob("*.err")) + list(stage_c_dwg.glob("*.err")))
+err_files = sorted(
+    list(stage_c_dxf.glob("*.err"))
+    + list(stage_c_dxf_raw.glob("*.err"))
+    + list(stage_c_dwg.glob("*.err"))
+)
 if err_files:
     details = "\n".join(f"{p.name}: {p.read_text(errors='replace')}" for p in err_files)
     raise SystemExit(f"ODAFileConverter produced .err files:\n{details}")
@@ -456,10 +462,16 @@ for c in stage_b:
     base_dxf = stage_a_dxf / ver / f"{stem}.dxf"
     clean_dxf = stage_c_dxf / f"{ver}__{stem}.clean.dxf"
     edited_dxf = stage_c_dxf / f"{ver}__{stem}.edited.dxf"
+    clean_dxf_raw = stage_c_dxf_raw / f"{ver}__{stem}.clean.dxf"
+    edited_dxf_raw = stage_c_dxf_raw / f"{ver}__{stem}.edited.dxf"
     clean_oda_dwg = stage_c_dwg / f"{ver}__{stem}.clean.dwg"
     edited_oda_dwg = stage_c_dwg / f"{ver}__{stem}.edited.dwg"
 
-    missing = [str(p) for p in (base_dxf, clean_dxf, edited_dxf, clean_oda_dwg, edited_oda_dwg) if not p.is_file()]
+    missing = [
+        str(p)
+        for p in (base_dxf, clean_dxf, edited_dxf, clean_dxf_raw, edited_dxf_raw, clean_oda_dwg, edited_oda_dwg)
+        if not p.is_file()
+    ]
     if missing:
         failures.append(f"{ver}/{stem}: Missing ODA output(s): {missing}")
         continue
@@ -467,20 +479,34 @@ for c in stage_b:
     base_info = inspect_dxf(base_dxf)
     clean_info = inspect_dxf(clean_dxf)
     edited_info = inspect_dxf(edited_dxf)
+    clean_raw_info = inspect_dxf(clean_dxf_raw)
+    edited_raw_info = inspect_dxf(edited_dxf_raw)
     dwgread_clean_rc = run_dwgread(stage_b_out / c["cleanFile"])
     dwgread_edited_rc = run_dwgread(stage_b_out / c["editedFile"])
 
     if clean_info["auditErrors"] != 0 or clean_info["recoverErrors"] != 0:
-        failures.append(f"{ver}/{stem} clean: ezdxf audit/recover errors ({clean_info})")
+        failures.append(f"{ver}/{stem} clean (Audit=1): ezdxf audit/recover errors ({clean_info})")
     if edited_info["auditErrors"] != 0 or edited_info["recoverErrors"] != 0:
-        failures.append(f"{ver}/{stem} edited: ezdxf audit/recover errors ({edited_info})")
+        failures.append(f"{ver}/{stem} edited (Audit=1): ezdxf audit/recover errors ({edited_info})")
+    if clean_raw_info["auditErrors"] != 0 or clean_raw_info["recoverErrors"] != 0:
+        failures.append(f"{ver}/{stem} clean (Audit=0 raw): ezdxf audit/recover errors ({clean_raw_info})")
+    if edited_raw_info["auditErrors"] != 0 or edited_raw_info["recoverErrors"] != 0:
+        failures.append(f"{ver}/{stem} edited (Audit=0 raw): ezdxf audit/recover errors ({edited_raw_info})")
     if clean_info["modelspaceEntities"] != base_info["modelspaceEntities"]:
         failures.append(
             f"{ver}/{stem}: clean modelspace expected {base_info['modelspaceEntities']} (baseline), got {clean_info['modelspaceEntities']}"
         )
+    if clean_raw_info["modelspaceEntities"] != base_info["modelspaceEntities"]:
+        failures.append(
+            f"{ver}/{stem}: raw (Audit=0) clean modelspace expected {base_info['modelspaceEntities']}, got {clean_raw_info['modelspaceEntities']}"
+        )
     if edited_info["modelspaceEntities"] != clean_info["modelspaceEntities"] + 1:
         failures.append(
             f"{ver}/{stem}: edited modelspace expected {clean_info['modelspaceEntities'] + 1}, got {edited_info['modelspaceEntities']}"
+        )
+    if edited_raw_info["modelspaceEntities"] != clean_raw_info["modelspaceEntities"] + 1:
+        failures.append(
+            f"{ver}/{stem}: raw (Audit=0) edited modelspace expected {clean_raw_info['modelspaceEntities'] + 1}, got {edited_raw_info['modelspaceEntities']}"
         )
     if clean_info["layouts"] != base_info["layouts"]:
         failures.append(f"{ver}/{stem}: layout parity mismatch clean={clean_info['layouts']} base={base_info['layouts']}")
@@ -492,6 +518,8 @@ for c in stage_b:
         "base": base_info,
         "cleanOda": clean_info,
         "editedOda": edited_info,
+        "cleanOdaRaw": clean_raw_info,
+        "editedOdaRaw": edited_raw_info,
         "dwgreadCleanRc": dwgread_clean_rc,
         "dwgreadEditedRc": dwgread_edited_rc,
     })
@@ -512,8 +540,9 @@ if command -v dwgread >/dev/null 2>&1; then
 fi
 echo "Audit toolchain: ODAFileConverter=${ODA_VER}, ezdxf=${EZDXF_VER}, dwgread=${DWGREAD_STATE}"
 xvfb-run -a ODAFileConverter "/work/stage_b_out" "/work/stage_c_dxf" "ACAD2018" "DXF" "0" "1" "*.dwg"
+xvfb-run -a ODAFileConverter "/work/stage_b_out" "/work/stage_c_dxf_raw" "ACAD2018" "DXF" "0" "0" "*.dwg"
 xvfb-run -a ODAFileConverter "/work/stage_b_out" "/work/stage_c_dwg" "ACAD2018" "DWG" "0" "1" "*.dwg"
-python3 /work/stage_c_verify.py /work/stage_b.json /work/stage_a_dxf /work/stage_c_dxf /work/stage_c_dwg /work/stage_b_out /work/final_report.json
+python3 /work/stage_c_verify.py /work/stage_b.json /work/stage_a_dxf /work/stage_c_dxf /work/stage_c_dxf_raw /work/stage_c_dwg /work/stage_b_out /work/final_report.json
 SH
 
 docker run --rm --user "$(id -u):$(id -g)" -e LC_ALL=C.UTF-8 -e HOME=/tmp -v "${WORKDIR}:/work" "${IMAGE_NAME}" bash /work/stage_c.sh

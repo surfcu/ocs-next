@@ -1187,19 +1187,18 @@ async function mountEditorHost({
     if (init && init.keepalive) {
       keepaliveRequests.push({ url: String(targetUrl), method: init.method, body: init.body })
     }
+    let resp = null
     if (typeof currentFetchInterceptor === 'function') {
-      const synthetic = await currentFetchInterceptor({
+      resp = await currentFetchInterceptor({
         url: String(targetUrl),
         method: reqMethod,
         input,
         init,
       })
-      if (synthetic) {
-        historyEntry.completed = true
-        return synthetic
-      }
     }
-    const resp = await client.fetch(input, init)
+    if (!resp) {
+      resp = await client.fetch(input, init)
+    }
     historyEntry.completed = true
     if (resp && typeof resp.arrayBuffer === 'function') {
       const origArrayBuffer = resp.arrayBuffer.bind(resp)
@@ -1993,6 +1992,11 @@ async function main() {
       dwgTab.els['ocs-save-copy-label'].textContent,
       'Save as copy (required for original .dwg)'
     )
+    assert.equal(
+      dwgTab.fetchHistory.some((r) => r.method === 'POST' && r.url.includes(`/lock/${dwgId}/acquire`)),
+      false,
+      'Original .dwg open must NOT acquire an exclusive edit lock until copy adoption (Opus L4)'
+    )
 
     dwgTab.dispatchFromFrame({ type: 'ocs:dirty', dirty: true })
     await dwgTab.els['ocs-save-btn'].click()
@@ -2663,6 +2667,180 @@ async function main() {
       iTab.destroy()
     }
     pass('Test I: stale saveId rejection (S2-F01), pre-PUT PROPFIND fail-closed (S2-F03), pre-takeover save guard (S2-F02), and stale heartbeat isolation (S2-F04) passed')
+
+    // Test J: Opus 5.5 High hardening regressions (H2, M2, L2, L3, L7)
+    const jSsr = await adminClient.getEditorSsr(dxfId)
+    const jTab = await mountEditorHost({
+      client: adminClient,
+      ssr: jSsr,
+      editorHostCode,
+      sessionStorageMap: new Map(),
+      broadcastChannelHub: bcHub,
+      fetchInterceptor: async ({ url, method, input, init }) => {
+        // L7: simulate Apache mod_deflate wrapping GET ETag as W/"<etag>-gzip"
+        if (method === 'GET' && url.endsWith('/CAD/viewport_associations.dxf')) {
+          const realRes = await adminClient.fetch(input, init)
+          const buf = await realRes.arrayBuffer()
+          const rawEtag = realRes.headers.get('etag') || '"fallback"'
+          const inner = rawEtag.replace(/^"|"$/g, '')
+          return new Response(buf, {
+            status: 200,
+            headers: {
+              'Content-Type': 'application/octet-stream',
+              ETag: `W/"${inner}-gzip"`,
+            },
+          })
+        }
+        return null
+      },
+    })
+    try {
+      jTab.dispatchFromFrame({ type: 'ocs:ready', version: '2026.48' })
+      const jOpen1 = await waitFor(
+        () => jTab.outboundMessages.find((m) => m.type === 'ocs:open'),
+        'Test J initial ocs:open'
+      )
+      assert.equal(jOpen1.readOnly, false)
+      jTab.dispatchFromFrame({ type: 'ocs:loaded', name: jOpen1.name, readOnly: false })
+
+      // L7: weak/gzip GET ETag must normalize cleanly against canonical PROPFIND ETag for in-place PUT
+      await new Promise((r) => setTimeout(r, 1100))
+      const jEdit1 = Buffer.concat([origDxfBytes, Buffer.from('\n999\nOPUS_L7_GZIP_ETAG\n')])
+      jTab.dispatchFromFrame({
+        type: 'ocs:save',
+        saveId: 'save-20',
+        name: 'viewport_associations.dxf',
+        format: 'dxf',
+        buffer: jEdit1,
+      })
+      const jAck20 = await waitFor(
+        () => jTab.outboundMessages.find((m) => m.type === 'ocs:saved' && m.saveId === 'save-20'),
+        'Test J L7 weak/gzip ETag in-place save ack'
+      )
+      assert.equal(jAck20.ok, true)
+      assert.equal(jAck20.name, 'CAD/viewport_associations.dxf')
+
+      // H2: unrelated drawing tab name must be refused without touching server file
+      const idxBeforeH2 = jTab.fetchHistory.length
+      jTab.dispatchFromFrame({
+        type: 'ocs:save',
+        saveId: 'save-21',
+        name: 'other_local_drawing.dxf',
+        format: 'dxf',
+        buffer: jEdit1,
+      })
+      const h2Ack = await waitFor(
+        () => jTab.outboundMessages.find((m) => m.type === 'ocs:saved' && m.saveId === 'save-21'),
+        'Test J H2 mismatched tab save rejection'
+      )
+      assert.equal(h2Ack.ok, false)
+      assert.match(h2Ack.error || '', /does not match/i)
+      assert.equal(
+        jTab.fetchHistory.slice(idxBeforeH2).some((r) => r.method === 'PUT'),
+        false,
+        'Mismatched drawing name must NOT trigger WebDAV PUT (Opus H2)'
+      )
+
+      // M2: empty 0-byte and garbage non-CAD payloads must be refused
+      const idxBeforeM2 = jTab.fetchHistory.length
+      jTab.dispatchFromFrame({
+        type: 'ocs:save',
+        saveId: 'save-22',
+        name: 'viewport_associations.dxf',
+        format: 'dxf',
+        buffer: Buffer.alloc(0),
+      })
+      const m2EmptyAck = await waitFor(
+        () => jTab.outboundMessages.find((m) => m.type === 'ocs:saved' && m.saveId === 'save-22'),
+        'Test J M2 empty buffer rejection'
+      )
+      assert.equal(m2EmptyAck.ok, false)
+      assert.match(m2EmptyAck.error || '', /empty or invalid/i)
+
+      jTab.dispatchFromFrame({
+        type: 'ocs:save',
+        saveId: 'save-23',
+        name: 'viewport_associations.dxf',
+        format: 'dxf',
+        buffer: Buffer.from('<html><body>not a dxf</body></html>'),
+      })
+      const m2GarbageAck = await waitFor(
+        () => jTab.outboundMessages.find((m) => m.type === 'ocs:saved' && m.saveId === 'save-23'),
+        'Test J M2 garbage buffer rejection'
+      )
+      assert.equal(m2GarbageAck.ok, false)
+      assert.match(m2GarbageAck.error || '', /empty or invalid/i)
+      assert.equal(
+        jTab.fetchHistory.slice(idxBeforeM2).some((r) => r.method === 'PUT'),
+        false,
+        'Empty/garbage CAD payload must NOT trigger WebDAV PUT (Opus M2)'
+      )
+
+      // L3: saveCopyCheck forced on by lockLost must restore user's unchecked preference on re-acquire
+      assert.equal(jTab.els['ocs-save-as-copy'].checked, false)
+      const tempSteal = await adminClient.fetch(`/index.php/apps/opencadstudio/lock/${dxfId}/acquire`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', requesttoken: adminClient.requestToken },
+        body: JSON.stringify({ tabId: 'test-j-l3-other', force: true }),
+      })
+      const tempStealJson = await tempSteal.json()
+      assert.equal(tempStealJson.acquired, true)
+      await jTab.fireHeartbeatTick()
+      await waitFor(
+        () =>
+          jTab.els['ocs-mode-badge'].textContent === 'Copy-only (Lock lost)' &&
+          jTab.els['ocs-save-as-copy'].checked === true,
+        'Test J L3 lockLost forces save-as-copy checked'
+      )
+      // Release other tab's lock and recover via bfcache pageshow -> lock re-acquired, checkbox restored to false
+      await adminClient
+        .fetch(`/index.php/apps/opencadstudio/lock/${dxfId}/release`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', requesttoken: adminClient.requestToken },
+          body: JSON.stringify({ token: tempStealJson.token }),
+        })
+        .then((r) => r.arrayBuffer())
+      // Trigger takeover on jTab? Instead test handleLostHeartbeat(409) recovery via another expired-token cycle:
+      await jTab.els['ocs-takeover-btn'].click()
+      await waitFor(
+        () => jTab.outboundMessages.filter((m) => m.type === 'ocs:open').length >= 2,
+        'Test J L3 post-takeover ocs:open'
+      )
+      jTab.dispatchFromFrame({ type: 'ocs:loaded', name: 'viewport_associations.dxf', readOnly: false })
+      assert.equal(
+        jTab.els['ocs-save-as-copy'].checked,
+        false,
+        'saveCopyCheck.checked must restore to unchecked after lock recovery (Opus L3)'
+      )
+
+      // L2: repeated ocs:ready (iframe reload) must re-fetch drawing and reset highestAcceptedSaveSeq
+      const opensBeforeReload = jTab.outboundMessages.filter((m) => m.type === 'ocs:open').length
+      jTab.dispatchFromFrame({ type: 'ocs:ready', version: '2026.48' })
+      await waitFor(
+        () => jTab.outboundMessages.filter((m) => m.type === 'ocs:open').length > opensBeforeReload,
+        'Test J L2 repeated ocs:ready re-pushes drawing'
+      )
+      jTab.dispatchFromFrame({ type: 'ocs:loaded', name: 'viewport_associations.dxf', readOnly: false })
+      await new Promise((r) => setTimeout(r, 1100))
+      const jEdit2 = Buffer.concat([origDxfBytes, Buffer.from('\n999\nOPUS_L2_AFTER_RELOAD\n')])
+      jTab.dispatchFromFrame({
+        type: 'ocs:save',
+        saveId: 'save-1',
+        name: 'viewport_associations.dxf',
+        format: 'dxf',
+        buffer: jEdit2,
+      })
+      const l2Ack = await waitFor(
+        () => jTab.outboundMessages.find((m) => m.type === 'ocs:saved' && m.saveId === 'save-1'),
+        'Test J L2 save-1 after iframe reload'
+      )
+      assert.equal(l2Ack.ok, true, `Expected save-1 to succeed after iframe reload, got ${JSON.stringify(l2Ack)}`)
+      assert.equal(l2Ack.name, 'CAD/viewport_associations.dxf')
+      await jTab.triggerPageHide()
+    } finally {
+      jTab.destroy()
+    }
+    pass('Test J: document-name binding (H2), CAD magic/empty guard (M2), iframe reload seq reset (L2), checkbox restore (L3), and weak/gzip ETag normalization (L7) passed')
 
     console.log('ALL FRONTEND HOST LIVE INTEGRATION TESTS PASSED')
   } finally {

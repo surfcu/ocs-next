@@ -34,6 +34,65 @@ function extractExtension(name) {
   return dot === -1 ? '' : name.slice(dot + 1).toLowerCase()
 }
 
+function extractBasename(name) {
+  const s = String(name || '').trim()
+  if (!s) return ''
+  const idx = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'))
+  return idx === -1 ? s : s.slice(idx + 1)
+}
+
+function stripExtension(name) {
+  const dot = (name || '').lastIndexOf('.')
+  return dot > 0 ? name.slice(0, dot) : name || ''
+}
+
+function normalizeEtagForCompare(etag) {
+  if (typeof etag !== 'string') return ''
+  let s = etag.trim()
+  if (s.startsWith('W/') || s.startsWith('w/')) {
+    s = s.slice(2).trim()
+  }
+  if (s.startsWith('"') && s.endsWith('"') && s.length >= 2) {
+    s = s.slice(1, -1)
+  }
+  return s.replace(/-(?:gzip|br)$/i, '')
+}
+
+function isValidCadPayload(buffer, format) {
+  if (!(buffer instanceof ArrayBuffer) || buffer.byteLength === 0) return false
+  const bytes = new Uint8Array(buffer)
+  if (format === 'dwg') {
+    if (bytes.byteLength < 6) return false
+    const magic = String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5])
+    return /^AC10\d\d$/.test(magic)
+  }
+  if (format === 'dxf') {
+    if (bytes.byteLength >= 22) {
+      let binHeader = ''
+      for (let i = 0; i < 22; i++) binHeader += String.fromCharCode(bytes[i])
+      if (binHeader === 'AutoCAD Binary DXF\r\n\x1a\0') return true
+    }
+    const headLen = Math.min(bytes.byteLength, 4096)
+    let head = ''
+    for (let i = 0; i < headLen; i++) {
+      if (bytes[i] === 0) return false
+      head += String.fromCharCode(bytes[i])
+    }
+    if (/(?:^|\r?\n)\s*(?:0\r?\n\s*(?:SECTION|EOF)|999\r?\n)/i.test(head)) return true
+    const tailStart = Math.max(0, bytes.byteLength - 1024)
+    let tail = ''
+    for (let i = tailStart; i < bytes.byteLength; i++) {
+      tail += String.fromCharCode(bytes[i])
+    }
+    return /(?:^|\r?\n)\s*0\r?\n\s*EOF(?:\r?\n|\s|$)/i.test(tail)
+  }
+  return false
+}
+
+const LOCK_TIMEOUT_MS = 15000
+const PROPFIND_TIMEOUT_MS = 30000
+const TRANSFER_TIMEOUT_MS = 180000
+
 function formatByteSize(bytes) {
   const n = Number(bytes) || 0
   if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`
@@ -104,6 +163,7 @@ async function fetchPropfindMeta(url) {
     const res = await axios.request({
       method: 'PROPFIND',
       url,
+      timeout: PROPFIND_TIMEOUT_MS,
       headers: {
         Depth: '0',
         'Content-Type': 'application/xml; charset=utf-8',
@@ -356,7 +416,28 @@ document.addEventListener('DOMContentLoaded', () => {
   let pendingSaveQueue = []
   let documentEpoch = 0
   let highestAcceptedSaveSeq = 0
+  let userSaveCopyPreference = false
+  let lockLostForcedCopy = false
+  const knownSessionNames = new Set()
   const customSaveTimeoutMs = Number(root.dataset.saveTimeoutMs || 0)
+
+  function registerSessionName(fileName) {
+    const base = extractBasename(fileName).toLowerCase()
+    if (!base) return
+    knownSessionNames.add(base)
+    if (extractExtension(base) === 'dwg') {
+      knownSessionNames.add(`${stripExtension(base)}.dxf`)
+    }
+  }
+  registerSessionName(originalFileName)
+
+  if (saveCopyCheck) {
+    saveCopyCheck.addEventListener('change', () => {
+      if (!saveCopyCheck.disabled) {
+        userSaveCopyPreference = Boolean(saveCopyCheck.checked)
+      }
+    })
+  }
 
   function parseSaveSeq(saveId) {
     if (typeof saveId === 'number' && Number.isSafeInteger(saveId) && saveId > 0) {
@@ -431,6 +512,7 @@ document.addEventListener('DOMContentLoaded', () => {
           saveCopyLabel.textContent = 'Save as copy (required for original .dwg)'
         }
       } else if (lockLost) {
+        lockLostForcedCopy = true
         saveCopyCheck.checked = true
         saveCopyCheck.disabled = true
         if (saveCopyLabel) {
@@ -438,6 +520,10 @@ document.addEventListener('DOMContentLoaded', () => {
         }
       } else {
         saveCopyCheck.disabled = false
+        if (lockLostForcedCopy) {
+          saveCopyCheck.checked = userSaveCopyPreference
+          lockLostForcedCopy = false
+        }
         if (saveCopyLabel) {
           saveCopyLabel.textContent = activeExt === 'dwg' ? 'Save as new copy' : 'Save as copy'
         }
@@ -598,7 +684,8 @@ document.addEventListener('DOMContentLoaded', () => {
     try {
       await axios.post(
         generateUrl('/apps/opencadstudio/lock/{fileId}/release', { fileId: fileIdToRelease }),
-        { token: tokenToRelease }
+        { token: tokenToRelease },
+        { timeout: LOCK_TIMEOUT_MS }
       )
     } catch {
       // Best effort
@@ -670,7 +757,10 @@ document.addEventListener('DOMContentLoaded', () => {
       return
     }
     const etagMatches = Boolean(
-      latestMeta.ok && latestMeta.etag && currentEtag && latestMeta.etag === currentEtag
+      latestMeta.ok &&
+        latestMeta.etag &&
+        currentEtag &&
+        normalizeEtagForCompare(latestMeta.etag) === normalizeEtagForCompare(currentEtag)
     )
     const sizeMatches =
       currentSize === null ||
@@ -683,7 +773,8 @@ document.addEventListener('DOMContentLoaded', () => {
       try {
         const res = await axios.post(
           generateUrl('/apps/opencadstudio/lock/{fileId}/acquire', { fileId: targetFileId }),
-          { tabId }
+          { tabId },
+          { timeout: LOCK_TIMEOUT_MS }
         )
         if (res.data?.acquired && res.data?.token) {
           if (pageHidden || activeFileId !== targetFileId || lockStateEpoch !== epochAtStart) {
@@ -704,7 +795,7 @@ document.addEventListener('DOMContentLoaded', () => {
             recheckMeta.ok &&
             recheckMeta.etag &&
             currentEtag &&
-            recheckMeta.etag === currentEtag &&
+            normalizeEtagForCompare(recheckMeta.etag) === normalizeEtagForCompare(currentEtag) &&
             recheckSizeOk &&
             recheckChecksumsOk
           ) {
@@ -766,7 +857,8 @@ document.addEventListener('DOMContentLoaded', () => {
       try {
         const res = await axios.post(
           generateUrl('/apps/opencadstudio/lock/{fileId}/heartbeat', { fileId: reqFileId }),
-          { token: reqToken }
+          { token: reqToken },
+          { timeout: LOCK_TIMEOUT_MS }
         )
         if (isStaleHeartbeat()) return
         if (!res.data?.ok) {
@@ -798,7 +890,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   async function acquireInitialLock() {
     await ensureUniqueTabId()
-    if (effectiveReadOnly || !activeFileId) {
+    if (effectiveReadOnly || !activeFileId || editingOriginalDwg) {
       lockReady = true
       refreshModeUi()
       tryPushDrawing()
@@ -807,7 +899,8 @@ document.addEventListener('DOMContentLoaded', () => {
     try {
       const res = await axios.post(
         generateUrl('/apps/opencadstudio/lock/{fileId}/acquire', { fileId: activeFileId }),
-        { tabId }
+        { tabId },
+        { timeout: LOCK_TIMEOUT_MS }
       )
       if (res.data?.acquired && res.data?.token) {
         if (initialDownloadFailed || pageHidden) {
@@ -862,7 +955,8 @@ document.addEventListener('DOMContentLoaded', () => {
     try {
       const res = await axios.post(
         generateUrl('/apps/opencadstudio/lock/{fileId}/acquire', { fileId: activeFileId }),
-        { tabId, force: true }
+        { tabId, force: true },
+        { timeout: LOCK_TIMEOUT_MS }
       )
       if (res.data?.acquired && res.data?.token) {
         documentEpoch += 1
@@ -922,7 +1016,14 @@ document.addEventListener('DOMContentLoaded', () => {
     if (lostHeartbeatInFlight) {
       await lostHeartbeatInFlight
     }
-    if (effectiveReadOnly || lockLost || lockReacquireInFlight || !activeFileId || lockToken) {
+    if (
+      effectiveReadOnly ||
+      editingOriginalDwg ||
+      lockLost ||
+      lockReacquireInFlight ||
+      !activeFileId ||
+      lockToken
+    ) {
       return
     }
     lockReacquireInFlight = true
@@ -944,7 +1045,8 @@ document.addEventListener('DOMContentLoaded', () => {
     try {
       const res = await axios.post(
         generateUrl('/apps/opencadstudio/lock/{fileId}/acquire', { fileId: newFileId }),
-        { tabId }
+        { tabId },
+        { timeout: LOCK_TIMEOUT_MS }
       )
       if (res.data?.acquired && res.data?.token) {
         recordAcquiredLock(res.data)
@@ -985,6 +1087,7 @@ document.addEventListener('DOMContentLoaded', () => {
       const url = `${davBase}/${encodeDavPath(activeRelativePath)}`
       const res = await axios.get(url, {
         responseType: 'arraybuffer',
+        timeout: TRANSFER_TIMEOUT_MS,
         onDownloadProgress: (evt) => {
           if (!evt || !evt.loaded || !statusEl) return
           const loadedKb = Math.round(evt.loaded / 1024)
@@ -1003,7 +1106,15 @@ document.addEventListener('DOMContentLoaded', () => {
         activeFileId = meta.fileId
       }
       initialDownloadFailed = false
-      currentEtag = etag
+      // Prefer canonical WebDAV PROPFIND ETag when it matches GET (handles Apache mod_deflate -gzip / W/ wrappers)
+      // while preserving null when GET intentionally omitted ETag (missing-ETag copy fallback).
+      currentEtag =
+        etag &&
+        meta.ok &&
+        meta.etag &&
+        normalizeEtagForCompare(meta.etag) === normalizeEtagForCompare(etag)
+          ? meta.etag
+          : etag
       currentSize = downloadedSize
       currentChecksums =
         meta.ok && (meta.size === null || downloadedSize === null || meta.size === downloadedSize)
@@ -1055,6 +1166,7 @@ document.addEventListener('DOMContentLoaded', () => {
       const copyUrl = `${davBase}/${encodeDavPath(copyPath)}`
       try {
         const res = await axios.put(copyUrl, buffer, {
+          timeout: TRANSFER_TIMEOUT_MS,
           headers: {
             'Content-Type': 'application/octet-stream',
             'If-None-Match': '*',
@@ -1094,6 +1206,7 @@ document.addEventListener('DOMContentLoaded', () => {
     activeRelativePath = copyPath
     activeFileName = nextName
     activeExt = extractExtension(nextName) || activeExt
+    registerSessionName(nextName)
     currentEtag = etag || null
     currentSize = Number.isFinite(size) ? size : null
     currentChecksums = checksums || null
@@ -1101,6 +1214,8 @@ document.addEventListener('DOMContentLoaded', () => {
     lockLost = false
     lockLostSameUser = false
     lockedBy = ''
+    userSaveCopyPreference = false
+    lockLostForcedCopy = false
     if (saveCopyCheck) saveCopyCheck.checked = false
 
     try {
@@ -1199,7 +1314,8 @@ document.addEventListener('DOMContentLoaded', () => {
     try {
       const res = await axios.post(
         generateUrl('/apps/opencadstudio/lock/{fileId}/heartbeat', { fileId: reqFileId }),
-        { token: reqToken }
+        { token: reqToken },
+        { timeout: LOCK_TIMEOUT_MS }
       )
       if (pageHidden || effectiveReadOnly || activeFileId !== reqFileId) return false
       if (isStaleCheck()) {
@@ -1331,7 +1447,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (
           !preMeta.ok ||
           !preMeta.etag ||
-          preMeta.etag !== currentEtag ||
+          normalizeEtagForCompare(preMeta.etag) !== normalizeEtagForCompare(currentEtag) ||
           (preMeta.size !== null && preMeta.size !== currentSize) ||
           (currentChecksums && preMeta.checksums !== currentChecksums)
         ) {
@@ -1339,7 +1455,7 @@ document.addEventListener('DOMContentLoaded', () => {
           conflictErr.response = { status: 412 }
           throw conflictErr
         }
-        const res = await axios.put(url, buffer, { headers })
+        const res = await axios.put(url, buffer, { headers, timeout: TRANSFER_TIMEOUT_MS })
         if (batchDocEpoch !== documentEpoch) {
           finishSaveIds(saveIds, false, { error: 'Canceled by lock takeover' })
           return
@@ -1480,12 +1596,34 @@ document.addEventListener('DOMContentLoaded', () => {
           }
         }
         break
-      case 'ocs:ready':
+      case 'ocs:ready': {
+        const wasAlreadyReady = frameReady
         frameReady = true
+        highestAcceptedSaveSeq = 0
         clearReadyWatchdog()
-        tryPushDrawing()
+        if (wasAlreadyReady) {
+          documentEpoch += 1
+          discardPendingSaves('Editor iframe reloaded')
+          loaded = false
+          requestSaveInFlight = false
+          saveRequestPending = false
+          pendingSaveFormat = null
+          clearSaveWatchdog()
+          refreshModeUi()
+          if (pendingOpenBuffer) {
+            tryPushDrawing()
+          } else if (loadStarted) {
+            fetchDrawing()
+          }
+        } else {
+          tryPushDrawing()
+        }
         break
+      }
       case 'ocs:loaded':
+        if (!loaded && typeof data.name === 'string' && data.name.trim()) {
+          registerSessionName(data.name)
+        }
         loaded = true
         clearOpenWatchdog()
         clearHostError()
@@ -1543,20 +1681,33 @@ document.addEventListener('DOMContentLoaded', () => {
           })
           break
         }
-        if (saveSeq !== null) {
-          highestAcceptedSaveSeq = saveSeq
-        }
         const expectedFmt = activeExt === 'dwg' ? 'dwg' : 'dxf'
-        const payloadExt = extractExtension(data.name)
+        const payloadBase = extractBasename(data.name)
+        const payloadExt = extractExtension(payloadBase)
         const formatValid = data.format === 'dxf' || data.format === 'dwg'
         const extConsistent = !payloadExt || payloadExt === data.format
         const formatMatches =
           extConsistent && (activeExt === 'dwg' ? formatValid : data.format === expectedFmt)
-        if (!(data.buffer instanceof ArrayBuffer) || !formatValid || !formatMatches) {
+        if (!formatValid || !formatMatches) {
           const msg = `Refused save: expected ${expectedFmt} payload.`
           if (statusEl) statusEl.textContent = msg
           postToFrame('ocs:saved', { ok: false, saveId: data.saveId, error: msg })
           break
+        }
+        if (payloadBase && !knownSessionNames.has(payloadBase.toLowerCase())) {
+          const msg = `Refused save: active editor tab (${payloadBase}) does not match ${activeFileName}.`
+          if (statusEl) statusEl.textContent = msg
+          postToFrame('ocs:saved', { ok: false, saveId: data.saveId, error: msg })
+          break
+        }
+        if (!isValidCadPayload(data.buffer, data.format)) {
+          const msg = `Refused save: empty or invalid ${data.format.toUpperCase()} payload.`
+          if (statusEl) statusEl.textContent = msg
+          postToFrame('ocs:saved', { ok: false, saveId: data.saveId, error: msg })
+          break
+        }
+        if (saveSeq !== null) {
+          highestAcceptedSaveSeq = saveSeq
         }
         enqueueSavePayload(data.buffer, data.saveId, data.format, documentEpoch)
         break

@@ -12,12 +12,17 @@ VIEWER_PASS="${OCS_VIEWER_PASS:-viewerpass123!}"
 pass() { printf 'PASS: %s\n' "$1"; }
 fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
 
-shopt -s nullglob
-wasm_files=("${ROOT_DIR}/public/wasm"/OpenCADStudio-*_bg.wasm)
-if (( ${#wasm_files[@]} == 0 )); then
-    fail "No OpenCADStudio-*_bg.wasm found in ${ROOT_DIR}/public/wasm"
-fi
-WASM_BASENAME="$(basename "${wasm_files[0]}")"
+MANIFEST_PATH="${ROOT_DIR}/public/wasm/asset-manifest.json"
+[[ -f "${MANIFEST_PATH}" ]] || fail "Missing ${MANIFEST_PATH}"
+WASM_BASENAME="$(python3 - "${MANIFEST_PATH}" <<'PY'
+import json, sys
+w = (json.load(open(sys.argv[1], encoding="utf-8")).get("wasm") or "").strip()
+if not w:
+    raise SystemExit("Missing wasm entry in asset-manifest.json")
+print(w)
+PY
+)"
+[[ -f "${ROOT_DIR}/public/wasm/${WASM_BASENAME}" ]] || fail "Missing manifest WASM file ${ROOT_DIR}/public/wasm/${WASM_BASENAME}"
 
 TMP_DIR="$(mktemp -d /tmp/ocs-verify-XXXXXX)"
 trap 'rm -rf "${TMP_DIR}"' EXIT

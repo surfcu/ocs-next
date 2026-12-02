@@ -61,11 +61,17 @@ REQUIRED_FILES=(
   "appinfo/info.xml"
   "appinfo/routes.php"
   "css/admin-settings.css"
+  "css/editor.css"
+  "css/files-action.css"
+  "css/frame.css"
   "img/app.svg"
   "js/admin-settings.js"
   "js/files-action.js"
   "js/editor-host.js"
   "js/frame-boot.js"
+  "templates/editor.php"
+  "templates/frame.php"
+  "templates/settings/admin.php"
   "public/wasm/.htaccess"
   "public/wasm/asset-manifest.json"
   "public/wasm/font-catalog.json"
@@ -292,7 +298,12 @@ for name in names:
         raise SystemExit(f"Archive entry outside {prefix}: {name}")
     if any(name == fp.rstrip('/') or name.startswith(fp) for fp in forbidden_prefixes):
         raise SystemExit(f"Forbidden dev path leaked into archive: {name}")
-    if name in forbidden_files or name.endswith(".map") or name.endswith(".gitkeep") or name.endswith(".d.ts") or logo_hashed_re.fullmatch(name):
+    if (
+        name in forbidden_files
+        or name.endswith((".map", ".gitkeep", ".d.ts", ".orig", ".rej", ".swp", ".swo", "~"))
+        or name.rsplit("/", 1)[-1] == ".DS_Store"
+        or logo_hashed_re.fullmatch(name)
+    ):
         raise SystemExit(f"Forbidden artifact leaked into archive: {name}")
 
 required_entries = {
@@ -301,11 +312,17 @@ required_entries = {
     f"{app_id}/THIRD_PARTY_NOTICES.md",
     f"{app_id}/appinfo/info.xml",
     f"{app_id}/css/admin-settings.css",
+    f"{app_id}/css/editor.css",
+    f"{app_id}/css/files-action.css",
+    f"{app_id}/css/frame.css",
     f"{app_id}/img/app.svg",
     f"{app_id}/js/admin-settings.js",
     f"{app_id}/js/editor-host.js",
     f"{app_id}/js/files-action.js",
     f"{app_id}/js/frame-boot.js",
+    f"{app_id}/templates/editor.php",
+    f"{app_id}/templates/frame.php",
+    f"{app_id}/templates/settings/admin.php",
     f"{app_id}/public/wasm/.htaccess",
     f"{app_id}/public/wasm/LICENSE",
     f"{app_id}/public/wasm/asset-manifest.json",

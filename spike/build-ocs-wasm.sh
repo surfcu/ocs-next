@@ -84,6 +84,11 @@ if [[ "${OCS_FORCE_BUILD}" != "1" ]] \
                 break
             fi
         done
+        # Only reuse if the vendor tree has no unexpected uncommitted edits (excluding patches/ when present).
+        DIRTY_FILES="$(git -C "${VENDOR_DIR}" status --porcelain --untracked-files=no 2>/dev/null || true)"
+        if (( ${#patches[@]} == 0 )) && [[ -n "${DIRTY_FILES}" ]]; then
+            PATCHES_APPLIED=0
+        fi
         if (( PATCHES_APPLIED == 1 )); then
             REUSE_EXISTING=1
             echo "Reusing existing up-to-date WASM build in ${TRUNK_OUT} (${EXPECTED_PROFILE}; pass --force-build to recompile)."
@@ -162,12 +167,11 @@ if (( REUSE_EXISTING == 0 )); then
         LOW_MEM_BUILD=1
     fi
 
-    LTO_TOML="\"${OCS_LTO}\""
+    LTO_ENV="${OCS_LTO}"
     if [[ "${OCS_LTO}" == "off" ]]; then
-        LTO_TOML="false"
+        LTO_ENV="false"
     fi
-    echo "Applying deterministic release profile: opt-level = \"${OCS_OPT_LEVEL}\", lto = ${LTO_TOML} (workspace + all dependencies)."
-    printf '\n[profile.release]\nopt-level = "%s"\nlto = %s\n' "${OCS_OPT_LEVEL}" "${LTO_TOML}" >> "${VENDOR_DIR}/.cargo/config.toml"
+    echo "Applying deterministic release profile via env: CARGO_PROFILE_RELEASE_OPT_LEVEL=${OCS_OPT_LEVEL}, CARGO_PROFILE_RELEASE_LTO=${LTO_ENV}."
 
     if (( LOW_MEM_BUILD == 1 )); then
         echo "Note: Host RAM < 16 GiB detected; setting CARGO_BUILD_JOBS=1 to avoid rustc OOM."
@@ -184,6 +188,8 @@ if (( REUSE_EXISTING == 0 )); then
     echo "Building OpenCADStudio for wasm32-unknown-unknown via Trunk..."
     (
         cd "${VENDOR_DIR}"
+        export CARGO_PROFILE_RELEASE_OPT_LEVEL="${OCS_OPT_LEVEL}"
+        export CARGO_PROFILE_RELEASE_LTO="${LTO_ENV}"
         if (( LOW_MEM_BUILD == 1 )); then
             export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"
         fi

@@ -37,12 +37,18 @@ class Admin implements ISettings {
         $warnBytes = self::DEFAULT_LARGE_FILE_WARN_BYTES;
         try {
             $valType = $this->appConfig->getValueType(Application::APP_ID, 'large_file_warn_bytes');
-            if ($valType === IAppConfig::VALUE_INT || $valType === IAppConfig::VALUE_FLOAT) {
+            if ($valType === IAppConfig::VALUE_INT) {
                 $rawWarn = (string)$this->appConfig->getValueInt(
                     Application::APP_ID,
                     'large_file_warn_bytes',
                     self::DEFAULT_LARGE_FILE_WARN_BYTES
                 );
+            } elseif ($valType === IAppConfig::VALUE_FLOAT) {
+                $rawWarn = (string)(int)round($this->appConfig->getValueFloat(
+                    Application::APP_ID,
+                    'large_file_warn_bytes',
+                    (float)self::DEFAULT_LARGE_FILE_WARN_BYTES
+                ));
             } else {
                 $rawWarn = trim($this->appConfig->getValueString(
                     Application::APP_ID,

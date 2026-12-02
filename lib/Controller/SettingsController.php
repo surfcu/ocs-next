@@ -11,6 +11,7 @@ use OCP\AppFramework\Controller;
 use OCP\AppFramework\Http;
 use OCP\AppFramework\Http\Attribute\NoCSRFRequired;
 use OCP\AppFramework\Http\JSONResponse;
+use OCP\Exceptions\AppConfigTypeConflictException;
 use OCP\IAppConfig;
 use OCP\IRequest;
 use Psr\Log\LoggerInterface;
@@ -123,11 +124,7 @@ class SettingsController extends Controller {
                     'error' => $e->getMessage(),
                 ], Http::STATUS_BAD_REQUEST);
             }
-            $this->appConfig->setValueString(
-                Application::APP_ID,
-                FontPackService::CONFIG_FONT_SOURCE_BASE_URL,
-                $savedBaseUrl
-            );
+            $this->writeStringConfig(FontPackService::CONFIG_FONT_SOURCE_BASE_URL, $savedBaseUrl);
         }
 
         if ($keepExistingWarnBytes) {
@@ -135,7 +132,7 @@ class SettingsController extends Controller {
             $warnMib = ($warnBytes > 0 && $warnBytes < 1048576) ? 1 : (int)round($warnBytes / 1048576);
         } else {
             $warnBytes = $warnMib * 1048576;
-            $this->appConfig->setValueInt(Application::APP_ID, 'large_file_warn_bytes', $warnBytes);
+            $this->writeIntConfig('large_file_warn_bytes', $warnBytes);
         }
 
         $defaultBaseUrl = '';
@@ -155,16 +152,40 @@ class SettingsController extends Controller {
         ], Http::STATUS_OK);
     }
 
+    private function writeIntConfig(string $key, int $value): void {
+        try {
+            $this->appConfig->setValueInt(Application::APP_ID, $key, $value);
+        } catch (AppConfigTypeConflictException) {
+            $this->appConfig->deleteKey(Application::APP_ID, $key);
+            $this->appConfig->setValueInt(Application::APP_ID, $key, $value);
+        }
+    }
+
+    private function writeStringConfig(string $key, string $value): void {
+        try {
+            $this->appConfig->setValueString(Application::APP_ID, $key, $value);
+        } catch (AppConfigTypeConflictException) {
+            $this->appConfig->deleteKey(Application::APP_ID, $key);
+            $this->appConfig->setValueString(Application::APP_ID, $key, $value);
+        }
+    }
+
     private function readStoredWarnBytes(): int {
         $default = 20_971_520;
         try {
             $valType = $this->appConfig->getValueType(Application::APP_ID, 'large_file_warn_bytes');
-            if ($valType === IAppConfig::VALUE_INT || $valType === IAppConfig::VALUE_FLOAT) {
+            if ($valType === IAppConfig::VALUE_INT) {
                 $rawWarn = (string)$this->appConfig->getValueInt(
                     Application::APP_ID,
                     'large_file_warn_bytes',
                     $default
                 );
+            } elseif ($valType === IAppConfig::VALUE_FLOAT) {
+                $rawWarn = (string)(int)round($this->appConfig->getValueFloat(
+                    Application::APP_ID,
+                    'large_file_warn_bytes',
+                    (float)$default
+                ));
             } else {
                 $rawWarn = trim($this->appConfig->getValueString(
                     Application::APP_ID,

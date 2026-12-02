@@ -180,12 +180,18 @@ class EditorController extends Controller {
         $rawWarnBytes = (string)self::DEFAULT_LARGE_FILE_WARN_BYTES;
         try {
             $valType = $this->appConfig->getValueType(Application::APP_ID, 'large_file_warn_bytes');
-            if ($valType === IAppConfig::VALUE_INT || $valType === IAppConfig::VALUE_FLOAT) {
+            if ($valType === IAppConfig::VALUE_INT) {
                 $rawWarnBytes = (string)$this->appConfig->getValueInt(
                     Application::APP_ID,
                     'large_file_warn_bytes',
                     self::DEFAULT_LARGE_FILE_WARN_BYTES
                 );
+            } elseif ($valType === IAppConfig::VALUE_FLOAT) {
+                $rawWarnBytes = (string)(int)round($this->appConfig->getValueFloat(
+                    Application::APP_ID,
+                    'large_file_warn_bytes',
+                    (float)self::DEFAULT_LARGE_FILE_WARN_BYTES
+                ));
             } else {
                 $rawWarnBytes = trim($this->appConfig->getValueString(
                     Application::APP_ID,
@@ -318,7 +324,8 @@ class EditorController extends Controller {
 
         $createExclusively = function (string $targetName) use ($folder, $bytes): File {
             $targetLower = mb_strtolower($targetName, 'UTF-8');
-            $lockKey = 'opencadstudio/create/' . $folder->getId() . '/' . hash('sha256', $targetLower);
+            // Must fit within Nextcloud's oc_file_locks.key VARCHAR(64) column on PostgreSQL/MySQL/MariaDB.
+            $lockKey = 'ocs/new/' . substr(hash('sha256', $folder->getId() . '/' . $targetLower), 0, 48);
             $this->lockingProvider->acquireLock($lockKey, ILockingProvider::LOCK_EXCLUSIVE, $targetName);
             try {
                 if ($folder->nodeExists($targetName)) {
@@ -425,8 +432,9 @@ class EditorController extends Controller {
             : '';
 
         $appRoot = __DIR__ . '/../..';
-        $cssVer = substr(md5((string)@filemtime($appRoot . '/css/frame.css')), 0, 8);
-        $bootVer = substr(md5((string)@filemtime($appRoot . '/js/frame-boot.js')), 0, 8);
+        // Hash file contents (not filemtime, which is normalized to @0 in deterministic release tarballs).
+        $cssVer = substr((string)(@hash_file('sha256', $appRoot . '/css/frame.css') ?: '0'), 0, 12);
+        $bootVer = substr((string)(@hash_file('sha256', $appRoot . '/js/frame-boot.js') ?: '0'), 0, 12);
         $fontVer = $this->fontPackService->getCatalogVersion();
         $fontUrlTemplate = $this->urlGenerator->linkToRoute(
             Application::APP_ID . '.editor.font',
@@ -518,16 +526,15 @@ class EditorController extends Controller {
             ]);
         }
 
-        $resolved = $this->fontPackService->resolveFontForServing($name);
-        if ($resolved === null) {
-            return new DataDisplayResponse('', Http::STATUS_NOT_FOUND, [
-                'Cache-Control' => 'no-store',
-            ]);
-        }
-
-        $etag = '"' . $resolved['sha256'] . '"';
         $ifNoneMatch = trim($this->request->getHeader('If-None-Match'));
         if ($ifNoneMatch !== '') {
+            $meta = $this->fontPackService->resolveFontForServing($name, false);
+            if ($meta === null) {
+                return new DataDisplayResponse('', Http::STATUS_NOT_FOUND, [
+                    'Cache-Control' => 'no-store',
+                ]);
+            }
+            $etag = '"' . $meta['sha256'] . '"';
             $candidates = array_map('trim', explode(',', $ifNoneMatch));
             foreach ($candidates as $candidate) {
                 if ($candidate === '*' || $candidate === $etag || $candidate === ('W/' . $etag)) {
@@ -539,6 +546,14 @@ class EditorController extends Controller {
             }
         }
 
+        $resolved = $this->fontPackService->resolveFontForServing($name, true);
+        if ($resolved === null) {
+            return new DataDisplayResponse('', Http::STATUS_NOT_FOUND, [
+                'Cache-Control' => 'no-store',
+            ]);
+        }
+
+        $etag = '"' . $resolved['sha256'] . '"';
         $headers = [
             'Content-Type' => 'font/ttf',
             'Content-Length' => (string)$resolved['size'],
@@ -549,6 +564,10 @@ class EditorController extends Controller {
 
         if ($resolved['source'] === 'bundled' && isset($resolved['path'])) {
             return new StreamResponse($resolved['path'], Http::STATUS_OK, $headers);
+        }
+
+        if (isset($resolved['stream']) && is_resource($resolved['stream'])) {
+            return new StreamResponse($resolved['stream'], Http::STATUS_OK, $headers);
         }
 
         if (isset($resolved['file'])) {

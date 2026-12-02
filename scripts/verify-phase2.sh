@@ -156,10 +156,14 @@ FILES_ACTION_SRC="$(grep -o 'opencadstudio/js/files-action\.js[^"]*' "${TMP_DIR}
 pass "/apps/files/ loads files-action.css and ${FILES_ACTION_SRC}"
 
 FONT_CAT_VER="$(sha256sum "${ROOT_DIR}/public/wasm/font-catalog.json" | cut -c 1-12)"
+FRAME_CSS_VER="$(sha256sum "${ROOT_DIR}/css/frame.css" | cut -c 1-12)"
+FRAME_BOOT_VER="$(sha256sum "${ROOT_DIR}/js/frame-boot.js" | cut -c 1-12)"
 curl -sS -b "${ADMIN_JAR}" "${BASE_URL}/index.php/apps/opencadstudio/frame?embed=1" -o "${TMP_DIR}/frame.html"
 grep -q "data-worker-ver=\"${WORKER_VER}\"" "${TMP_DIR}/frame.html" || fail "/frame missing data-worker-ver=\"${WORKER_VER}\""
 grep -qE "data-font-url-template=\"[^\"]*\?v=${FONT_CAT_VER}\"" "${TMP_DIR}/frame.html" || fail "/frame missing versioned data-font-url-template (?v=${FONT_CAT_VER})"
-pass "/frame exposes data-worker-ver=\"${WORKER_VER}\" and versioned fontUrlTemplate"
+grep -q "css/frame\.css?v=${FRAME_CSS_VER}" "${TMP_DIR}/frame.html" || fail "/frame missing content-hashed frame.css (?v=${FRAME_CSS_VER})"
+grep -q "js/frame-boot\.js?v=${FRAME_BOOT_VER}" "${TMP_DIR}/frame.html" || fail "/frame missing content-hashed frame-boot.js (?v=${FRAME_BOOT_VER})"
+pass "/frame exposes data-worker-ver=\"${WORKER_VER}\", content-hashed frame-boot.js/frame.css (M1), and versioned fontUrlTemplate"
 
 DXF_ID="$(get_file_id "${NC_USER}" "files/CAD/viewport_associations.dxf")"
 DWG_ID="$(get_file_id "${NC_USER}" "files/CAD/page-setups-metric.dwg")"
@@ -434,6 +438,25 @@ NEW2_NAME="$(json_field "$(cat "${TMP_DIR}/new2.json")" "fileName")"
 curl -fsS -u "${NC_USER}:${NC_PASS}" "${BASE_URL}/remote.php/dav/files/${NC_USER}/CAD/_verify_new/Untitled.dxf" -o "${TMP_DIR}/dl_untitled.dxf"
 cmp -s "${TMP_DIR}/dl_untitled.dxf" "${ROOT_DIR}/resources/blank.dxf" || fail "Created Untitled.dxf bytes differ from resources/blank.dxf"
 
+# Opus H1: Verify DBLockingProvider lock keys created by POST /new stay within oc_file_locks.key VARCHAR(64)
+docker exec "${CONTAINER_NAME}" php -r '
+    $dbPath = is_file("/var/www/html/data/nextcloud.db") ? "/var/www/html/data/nextcloud.db" : "/var/www/html/data/owncloud.db";
+    $db = new SQLite3($dbPath);
+    $res = $db->query("SELECT key FROM oc_file_locks WHERE key LIKE \"ocs/new/%\" OR key LIKE \"opencadstudio/%\"");
+    $count = 0;
+    while ($row = $res->fetchArray(SQLITE3_ASSOC)) {
+        $count++;
+        if (strlen($row["key"]) > 64) {
+            fwrite(STDERR, "oc_file_locks.key exceeds VARCHAR(64): " . strlen($row["key"]) . " (" . $row["key"] . ")\n");
+            exit(1);
+        }
+    }
+    if ($count === 0) {
+        fwrite(STDERR, "Expected at least one ocs/new/* row in oc_file_locks after POST /new\n");
+        exit(1);
+    }
+'
+
 # Verify read-only folder /new returns 403 for viewer
 curl -fsS -u "${NC_USER}:${NC_PASS}" -X MKCOL "${BASE_URL}/remote.php/dav/files/${NC_USER}/CAD/_ro_new_test" || true
 RO_SHARE_JSON="$(curl -fsS -u "${NC_USER}:${NC_PASS}" -H "OCS-APIREQUEST: true" -X POST \
@@ -532,8 +555,8 @@ NODE_BIN="${OCS_NODE_BIN:-}"
 if [[ -z "${NODE_BIN}" ]]; then
     if command -v node >/dev/null 2>&1; then
         NODE_BIN="$(command -v node)"
-    elif [[ -x /home/surfcu/.local/node/bin/node ]]; then
-        NODE_BIN="/home/surfcu/.local/node/bin/node"
+    elif [[ -x "${HOME}/.local/node/bin/node" ]]; then
+        NODE_BIN="${HOME}/.local/node/bin/node"
     else
         fail "node binary not found; set OCS_NODE_BIN"
     fi
@@ -590,7 +613,6 @@ print(ver)
 PY
 )"
 ARCHIVE_NAME="opencadstudio-${APP_VERSION}.tar.gz"
-rm -f "${ROOT_DIR}/dist/opencadstudio-"*-slim.tar.gz*
 "${ROOT_DIR}/scripts/package-release.sh" >/dev/null
 (cd "${ROOT_DIR}/dist" && sha256sum -c "${ARCHIVE_NAME}.sha256" >/dev/null)
 TAR_ENTRIES="$(tar -tzf "${ROOT_DIR}/dist/${ARCHIVE_NAME}")"
@@ -723,6 +745,18 @@ if (str_starts_with($uri, "/oversize/")) {
     echo $payload;
     exit;
 }
+if (str_starts_with($uri, "/oversize-chunked/")) {
+    header("Content-Type: font/ttf");
+    header("Transfer-Encoding: chunked");
+    $chunk = str_repeat("B", 32768);
+    for ($i = 0; $i < 16; $i++) {
+        $data = ($i === 0 ? "\x00\x01\x00\x00" : "") . $chunk;
+        echo dechex(strlen($data)) . "\r\n" . $data . "\r\n";
+        flush();
+    }
+    echo "0\r\n\r\n";
+    exit;
+}
 if (str_starts_with($uri, "/direct/")) {
     $target = __DIR__ . "/direct/" . basename($uri);
     if (is_file($target)) {
@@ -745,14 +779,30 @@ for _ in $(seq 1 20); do
 done
 docker exec "${CONTAINER_NAME}" curl -fsS "http://127.0.0.1:18089/direct/cyrillic.ttf" -o /dev/null || fail "Mock font HTTP server did not become ready"
 
-# S1-H1: Private/loopback literal IP must be rejected at config save when allow_local_remote_servers=false
+# S1-H1 & Opus ::1 nit: Private/loopback literal IPv4 and IPv6 must be rejected when allow_local_remote_servers=false
 docker exec -u www-data "${CONTAINER_NAME}" php occ config:system:set allow_local_remote_servers --value=false --type=boolean >/dev/null
-PRIV_IP_CODE="$(curl -sS -b "${ADMIN_JAR}" -X POST -H 'Content-Type: application/json' -H "requesttoken: ${SETTINGS_TOKEN}" \
-    -d '{"largeFileWarnMib":"20","fontSourceBaseUrl":"https://127.0.0.1:8443/fonts/"}' \
-    -o /dev/null -w '%{http_code}' "${BASE_URL}/index.php/apps/opencadstudio/settings/config")"
-[[ "${PRIV_IP_CODE}" == "400" ]] || fail "Expected 400 for https://127.0.0.1:8443/ with allow_local_remote_servers=false, got ${PRIV_IP_CODE}"
+for local_url in 'https://127.0.0.1:8443/fonts/' 'https://[::1]:8443/fonts/'; do
+    PRIV_IP_CODE="$(curl -sS -b "${ADMIN_JAR}" -X POST -H 'Content-Type: application/json' -H "requesttoken: ${SETTINGS_TOKEN}" \
+        -d "{\"largeFileWarnMib\":\"20\",\"fontSourceBaseUrl\":\"${local_url}\"}" \
+        -o /dev/null -w '%{http_code}' "${BASE_URL}/index.php/apps/opencadstudio/settings/config")"
+    [[ "${PRIV_IP_CODE}" == "400" ]] || fail "Expected 400 for ${local_url} with allow_local_remote_servers=false, got ${PRIV_IP_CODE}"
+done
 
 docker exec -u www-data "${CONTAINER_NAME}" php occ config:system:set allow_local_remote_servers --value=true --type=boolean >/dev/null
+
+# Opus ::1 nit: IPv6 loopback must be allowed when allow_local_remote_servers=true (not misclassified as 0.0.0.1)
+IPV6_LOCAL_CODE="$(curl -sS -b "${ADMIN_JAR}" -X POST -H 'Content-Type: application/json' -H "requesttoken: ${SETTINGS_TOKEN}" \
+    -d '{"largeFileWarnMib":"20","fontSourceBaseUrl":"http://[::1]:18089/direct/"}' \
+    -o /dev/null -w '%{http_code}' "${BASE_URL}/index.php/apps/opencadstudio/settings/config")"
+[[ "${IPV6_LOCAL_CODE}" == "200" ]] || fail "Expected 200 for http://[::1]:18089/ with allow_local_remote_servers=true, got ${IPV6_LOCAL_CODE}"
+
+# Opus L9: Saving config over a string-typed large_file_warn_bytes key must not throw AppConfigTypeConflictException (500)
+docker exec -u www-data "${CONTAINER_NAME}" php occ config:app:set -n opencadstudio large_file_warn_bytes --type=string --value="10485760" >/dev/null
+STR_CONFLICT_CODE="$(curl -sS -b "${ADMIN_JAR}" -X POST -H 'Content-Type: application/json' -H "requesttoken: ${SETTINGS_TOKEN}" \
+    -d '{"largeFileWarnMib":"25","fontSourceBaseUrl":""}' \
+    -o "${TMP_DIR}/str_conflict_cfg.json" -w '%{http_code}' "${BASE_URL}/index.php/apps/opencadstudio/settings/config")"
+[[ "${STR_CONFLICT_CODE}" == "200" && "$(json_field "$(cat "${TMP_DIR}/str_conflict_cfg.json")" "largeFileWarnBytes")" == "26214400" ]] || fail "Expected 200 overwriting string-typed large_file_warn_bytes (L9), got ${STR_CONFLICT_CODE}: $(cat "${TMP_DIR}/str_conflict_cfg.json")"
+restore_warn_threshold
 
 BAD_CFG_CODE="$(curl -sS -b "${ADMIN_JAR}" -X POST -H 'Content-Type: application/json' -H "requesttoken: ${SETTINGS_TOKEN}" \
     -d '{"largeFileWarnMib":"20","fontSourceBaseUrl":"ftp://example.com/fonts/"}' \
@@ -784,14 +834,16 @@ REDIR_CODE="$(curl -sS -b "${ADMIN_JAR}" -X POST -H 'Content-Type: application/j
 AFTER_REDIR_FONT="$(curl -sS -b "${ADMIN_JAR}" -o /dev/null -w '%{http_code}' "${BASE_URL}/index.php/apps/opencadstudio/font/cyrillic.ttf")"
 [[ "${AFTER_REDIR_FONT}" == "404" ]] || fail "Redirected font unexpectedly persisted (HTTP ${AFTER_REDIR_FONT})"
 
-# V5: Oversized Content-Length must abort with 422 size_mismatch before saving
-OVERSIZE_CFG_CODE="$(curl -sS -b "${ADMIN_JAR}" -X POST -H 'Content-Type: application/json' -H "requesttoken: ${SETTINGS_TOKEN}" \
-    -d '{"largeFileWarnMib":"20","fontSourceBaseUrl":"http://127.0.0.1:18089/oversize/"}' \
-    -o /dev/null -w '%{http_code}' "${BASE_URL}/index.php/apps/opencadstudio/settings/config")"
-[[ "${OVERSIZE_CFG_CODE}" == "200" ]] || fail "Expected 200 setting oversize fontSourceBaseUrl, got ${OVERSIZE_CFG_CODE}"
-OVERSIZE_CODE="$(curl -sS -b "${ADMIN_JAR}" -X POST -H 'Content-Type: application/json' -H "requesttoken: ${SETTINGS_TOKEN}" \
-    -d '{}' -o "${TMP_DIR}/oversize_install.json" -w '%{http_code}' "${BASE_URL}/index.php/apps/opencadstudio/settings/fonts/cyrillic/install")"
-[[ "${OVERSIZE_CODE}" == "422" && "$(json_field "$(cat "${TMP_DIR}/oversize_install.json")" "errorCode")" == "size_mismatch" ]] || fail "Expected 422 size_mismatch on oversized font, got ${OVERSIZE_CODE}: $(cat "${TMP_DIR}/oversize_install.json")"
+# V5 & Opus L8: Oversized Content-Length AND chunked oversized responses without Content-Length must abort with 422 size_mismatch
+for ov_path in '/oversize/' '/oversize-chunked/'; do
+    OVERSIZE_CFG_CODE="$(curl -sS -b "${ADMIN_JAR}" -X POST -H 'Content-Type: application/json' -H "requesttoken: ${SETTINGS_TOKEN}" \
+        -d "{\"largeFileWarnMib\":\"20\",\"fontSourceBaseUrl\":\"http://127.0.0.1:18089${ov_path}\"}" \
+        -o /dev/null -w '%{http_code}' "${BASE_URL}/index.php/apps/opencadstudio/settings/config")"
+    [[ "${OVERSIZE_CFG_CODE}" == "200" ]] || fail "Expected 200 setting oversize fontSourceBaseUrl (${ov_path}), got ${OVERSIZE_CFG_CODE}"
+    OVERSIZE_CODE="$(curl -sS -b "${ADMIN_JAR}" -X POST -H 'Content-Type: application/json' -H "requesttoken: ${SETTINGS_TOKEN}" \
+        -d '{}' -o "${TMP_DIR}/oversize_install.json" -w '%{http_code}' "${BASE_URL}/index.php/apps/opencadstudio/settings/fonts/cyrillic/install")"
+    [[ "${OVERSIZE_CODE}" == "422" && "$(json_field "$(cat "${TMP_DIR}/oversize_install.json")" "errorCode")" == "size_mismatch" ]] || fail "Expected 422 size_mismatch on oversized font (${ov_path}), got ${OVERSIZE_CODE}: $(cat "${TMP_DIR}/oversize_install.json")"
+done
 
 SAVE_CFG_CODE="$(curl -sS -b "${ADMIN_JAR}" -X POST -H 'Content-Type: application/json' -H "requesttoken: ${SETTINGS_TOKEN}" \
     -d '{"largeFileWarnMib":"20","fontSourceBaseUrl":"http://127.0.0.1:18089/direct/"}' \

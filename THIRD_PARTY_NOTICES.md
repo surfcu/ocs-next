@@ -38,11 +38,19 @@ When redistributing binary archives (`opencadstudio-<version>.tar.gz`), ensure r
 
 ---
 
-## 2. Bundled Frontend Libraries (`js/*.js`)
-The compiled frontend bundles in `js/` (`files-action.js`, `editor-host.js`, `frame-boot.js`, `admin-settings.js`) are built from `src/` in the `ocs-next` repository using Vite (`scripts/build-js.mjs`) and incorporate Nextcloud ecosystem client helpers from `package.json`:
+## 2. Bundled Noto Fonts (`public/wasm/fonts/`)
+- **Bundled Subsets:** `latin.ttf`, `greek.ttf` (with optional on-demand subsets installed into Nextcloud `IAppData` via Admin Settings, pinned by SHA-256 in `public/wasm/font-catalog.json`)
+- **License:** SIL Open Font License 1.1 (`OFL-1.1`; verbatim license text bundled at [public/wasm/fonts/OFL.txt](public/wasm/fonts/OFL.txt))
 
-- `@nextcloud/auth` — GPL-3.0-or-later
-- `@nextcloud/axios` (including `axios`) — GPL-3.0-or-later / MIT
-- `@nextcloud/event-bus` — GPL-3.0-or-later
-- `@nextcloud/files` — AGPL-3.0-or-later
-- `@nextcloud/router` — GPL-3.0-or-later
+---
+
+## 3. Bundled Frontend Libraries (`js/*.js`)
+The compiled frontend bundles in `js/` (`files-action.js`, `editor-host.js`, `frame-boot.js`, `admin-settings.js`) are built from `src/` in the `ocs-next` repository using Vite (`scripts/build-js.mjs`) and incorporate the following direct and transitive runtime dependencies from `package.json` / `package-lock.json`:
+
+- `@nextcloud/auth` — `GPL-3.0-or-later`
+- `@nextcloud/axios` — `GPL-3.0-or-later`
+- `@nextcloud/files` — `AGPL-3.0-or-later`
+- `@nextcloud/router` — `GPL-3.0-or-later`
+- Transitive bundled helpers (via `@nextcloud/*`): `@nextcloud/capabilities` (`GPL-3.0-or-later`), `@nextcloud/initial-state` (`GPL-3.0-or-later`), `@nextcloud/l10n` (`GPL-3.0-or-later`), `@nextcloud/logger` (`GPL-3.0-or-later`), `@nextcloud/paths` (`GPL-3.0-or-later`), `@nextcloud/sharing` (`GPL-3.0-or-later`), `axios` (`MIT`), `escape-html` (`MIT`), `is-svg` (`MIT`), `semver` (`ISC`)
+
+> **MIT License Notice (`axios`, `escape-html`, `is-svg`) / ISC License Notice (`semver`):** Permission is hereby granted, free of charge, to any person obtaining a copy of these libraries, to deal in them without restriction under the MIT / ISC licenses, provided their copyright and permission notices are preserved (exact versions and upstream package URLs are recorded in `package-lock.json` in the `ocs-next` source repository).
