@@ -4,30 +4,44 @@
     <id>opencadstudio</id>
     <name>Open CAD Studio</name>
     <summary>2D/3D DWG and DXF CAD viewer and editor powered by Open CAD Studio (WebAssembly)</summary>
-    <description><![CDATA[Open, view, and edit .dwg and .dxf drawings directly from Nextcloud Files in your browser using a bundled WebAssembly build of Open CAD Studio. All rendering and serialization run locally in your browser with conditional ETag conflict protection and version history—no external conversion servers required.]]></description>
-    <version>0.2.0</version>
+    <description><![CDATA[Open, view, and edit `.dwg` and `.dxf` drawings directly from **Nextcloud Files** in your browser using a bundled WebAssembly build of [Open CAD Studio](https://github.com/HakanSeven12/OpenCADStudio) — no external conversion servers or backend daemons required.
+
+### Key Features
+- **Client-Side WebAssembly Engine:** All CAD parsing, WebGL2 rendering, and serialization run locally in your browser inside a same-origin isolated iframe with page-scoped `'wasm-unsafe-eval'` CSP.
+- **Safe Save-Back & Conflict Protection:** In-place `.dxf` saves use conditional WebDAV `If-Match` ETags, pre-`PUT` size/checksum checks, Nextcloud `files_versions` history, and `900 s` TTL collaborative locks with heartbeat renewal.
+- **Conservative `.dwg` Handling (Beta):** Original `.dwg` opens enforce **Save as copy** by default during beta dogfooding and offer one-click **Save copy as .dxf** for lossless in-place editing. Always keep backups of production drawings.
+- **Slim Bundle & Optional Script Fonts:** Ships with Latin and Greek Noto fonts; administrators can configure the large-drawing warning threshold and download optional SHA-256-verified Noto script packs (CJK, Cyrillic, Arabic, Hebrew, Devanagari, Thai/Lao, Armenian/Georgian) into Nextcloud `appdata` under **Administration → Open CAD Studio**.
+- **Create Drawings:** Includes **+ New → New DXF drawing** in Nextcloud Files (Nextcloud 31–35).]]></description>
+    <version>0.2.0-beta.1</version>
     <licence>AGPL-3.0-or-later</licence>
-    <author>Abi</author>
+    <author mail="59124393+surfcu@users.noreply.github.com" homepage="https://github.com/surfcu">surfcu</author>
     <namespace>OpenCadStudio</namespace>
+    <documentation>
+        <user>https://github.com/surfcu/ocs-next#readme</user>
+        <admin>https://github.com/surfcu/ocs-next#phase-1-quickstart-nextcloud-app</admin>
+    </documentation>
     <category>files</category>
     <category>office</category>
+    <website>https://github.com/surfcu/ocs-next</website>
+    <bugs>https://github.com/surfcu/ocs-next/issues</bugs>
+    <repository type="git">https://github.com/surfcu/ocs-next.git</repository>
     <dependencies>
         <php min-version="8.1" />
         <nextcloud min-version="31" max-version="35" />
     </dependencies>
+    <background-jobs>
+        <job>OCA\OpenCadStudio\BackgroundJob\PurgeExpiredLocksJob</job>
+    </background-jobs>
+    <repair-steps>
+        <post-migration>
+            <step>OCA\OpenCadStudio\Migration\RegisterMimeTypes</step>
+        </post-migration>
+        <install>
+            <step>OCA\OpenCadStudio\Migration\RegisterMimeTypes</step>
+        </install>
+    </repair-steps>
     <settings>
         <admin>OCA\OpenCadStudio\Settings\Admin</admin>
         <admin-section>OCA\OpenCadStudio\Settings\AdminSection</admin-section>
     </settings>
-    <repair-steps>
-        <install>
-            <step>OCA\OpenCadStudio\Migration\RegisterMimeTypes</step>
-        </install>
-        <post-migration>
-            <step>OCA\OpenCadStudio\Migration\RegisterMimeTypes</step>
-        </post-migration>
-    </repair-steps>
-    <background-jobs>
-        <job>OCA\OpenCadStudio\BackgroundJob\PurgeExpiredLocksJob</job>
-    </background-jobs>
 </info>

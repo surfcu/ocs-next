@@ -1,0 +1,76 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in Open CAD Studio for Nextcloud (opencadstudio)
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! Please fill in the environment details below so we can reproduce and fix it quickly.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear and concise description of the bug and what you expected to happen.
+      placeholder: Describe the issue...
+    validations:
+      required: true
+  - type: input
+    id: nextcloud_version
+    attributes:
+      label: Nextcloud version
+      description: Exact Nextcloud server version (e.g. 31.0.14, 35.0.3).
+      placeholder: "35.0.3"
+    validations:
+      required: true
+  - type: input
+    id: php_db
+    attributes:
+      label: PHP version & database
+      description: PHP version and database backend (e.g. PHP 8.3, PostgreSQL 16 / MariaDB 10.11 / SQLite).
+      placeholder: "PHP 8.3, PostgreSQL 16"
+    validations:
+      required: true
+  - type: input
+    id: app_and_engine_version
+    attributes:
+      label: opencadstudio version & bundled Open CAD Studio commit
+      description: Found in Nextcloud under Settings -> Administration -> Open CAD Studio.
+      placeholder: "0.2.0-beta.1 (OpenCADStudio 23e2b2772)"
+    validations:
+      required: true
+  - type: input
+    id: browser_os
+    attributes:
+      label: Browser, OS & WebGL2 status
+      description: Browser name/version, operating system, and whether WebGL2 is enabled.
+      placeholder: "Firefox 133 on Linux (WebGL2 enabled)"
+    validations:
+      required: true
+  - type: input
+    id: cad_file
+    attributes:
+      label: CAD file format, version & size (if applicable)
+      description: e.g. .dwg (AC1032 / 2018, 4.2 MiB) or .dxf (AC1027, 18 MiB).
+      placeholder: ".dwg (2018 / AC1032), 4.2 MiB"
+    validations:
+      required: false
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Exact steps to trigger the issue.
+      placeholder: |
+        1. Open Files and click ...
+        2. Edit ...
+        3. Click Save ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Browser console / Nextcloud logs
+      description: Any relevant errors from the browser DevTools console, Network tab, or data/nextcloud.log.
+      render: text
+    validations:
+      required: false

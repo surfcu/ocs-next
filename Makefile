@@ -1,4 +1,4 @@
-.PHONY: build dist clean-dist
+.PHONY: build dist dist-signed clean-dist
 
 NODE ?= node
 
@@ -8,6 +8,9 @@ build:
 
 dist:
 	./scripts/package-release.sh
+
+dist-signed:
+	./scripts/package-release.sh --sign
 
 clean-dist:
 	rm -rf ./dist

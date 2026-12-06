@@ -605,21 +605,63 @@ wait_for_warn_ssr "20971520" "${TMP_DIR}/edit_default.html"
 grep -q 'id="ocs-size-modal"[^>]*hidden' "${TMP_DIR}/edit_default.html" || fail "Expected #ocs-size-modal hidden under default threshold"
 pass "large_file_warn_bytes SSR config (string & integer) toggles warning gate and deferred iframe cleanly"
 
-echo "=== 8. Checking allowlisted slim release tarball packaging (scripts/package-release.sh) ==="
-APP_VERSION="$(python3 - "${ROOT_DIR}/appinfo/info.xml" <<'PY'
-import sys, xml.etree.ElementTree as ET
-ver = (ET.parse(sys.argv[1]).getroot().findtext("version") or "").strip()
+echo "=== 8. Checking App Store metadata and allowlisted slim release tarball packaging (scripts/package-release.sh) ==="
+APP_VERSION="$(python3 - "${ROOT_DIR}/appinfo/info.xml" "${ROOT_DIR}/package.json" "${ROOT_DIR}/CHANGELOG.md" <<'PY'
+import json, pathlib, sys, xml.etree.ElementTree as ET
+root = ET.parse(sys.argv[1]).getroot()
+ver = (root.findtext("version") or "").strip()
 if not ver:
     raise SystemExit("Missing <version> in appinfo/info.xml")
+pkg_ver = (json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8")).get("version") or "").strip()
+if pkg_ver != ver:
+    raise SystemExit(f"Version mismatch: appinfo/info.xml={ver!r} package.json={pkg_ver!r}")
+bugs = (root.findtext("bugs") or "").strip()
+if not bugs.startswith(("https://", "http://")):
+    raise SystemExit(f"Missing or invalid <bugs> URL in appinfo/info.xml: {bugs!r}")
+licence = (root.findtext("licence") or "").strip()
+if licence != "AGPL-3.0-or-later":
+    raise SystemExit(f"Unexpected <licence> in appinfo/info.xml: {licence!r}")
+top_tags = [child.tag for child in root]
+for earlier, later in (("dependencies", "background-jobs"), ("background-jobs", "repair-steps"), ("repair-steps", "settings")):
+    if earlier in top_tags and later in top_tags and top_tags.index(earlier) > top_tags.index(later):
+        raise SystemExit(f"appinfo/info.xml XSD order violation: <{earlier}> must precede <{later}>")
+repair = root.find("repair-steps")
+if repair is not None:
+    r_tags = [child.tag for child in repair]
+    if "post-migration" in r_tags and "install" in r_tags and r_tags.index("post-migration") > r_tags.index("install"):
+        raise SystemExit("appinfo/info.xml XSD order violation: <post-migration> must precede <install>")
+changelog = pathlib.Path(sys.argv[3]).read_text(encoding="utf-8")
+if "## [Unreleased]" not in changelog or ver not in changelog:
+    raise SystemExit(f"CHANGELOG.md must contain '## [Unreleased]' and version {ver!r}")
 print(ver)
 PY
 )"
+INFO_XSD_PATH="${OCS_INFO_XSD:-/tmp/nc-info.xsd}"
+if [[ -f "${INFO_XSD_PATH}" ]]; then
+    docker exec -i "${CONTAINER_NAME}" php -r '
+        libxml_use_internal_errors(true);
+        $xsd = stream_get_contents(STDIN);
+        $dom = new DOMDocument();
+        if (!$dom->load("/var/www/html/custom_apps/opencadstudio/appinfo/info.xml")) {
+            fwrite(STDERR, "Failed to parse info.xml\n");
+            exit(1);
+        }
+        if (!$dom->schemaValidateSource($xsd)) {
+            foreach (libxml_get_errors() as $err) {
+                fwrite(STDERR, trim($err->message) . " (line " . $err->line . ")\n");
+            }
+            exit(1);
+        }
+    ' < "${INFO_XSD_PATH}" || fail "appinfo/info.xml failed live info.xsd validation"
+    pass "appinfo/info.xml validated against info.xsd (${INFO_XSD_PATH})"
+fi
 ARCHIVE_NAME="opencadstudio-${APP_VERSION}.tar.gz"
 "${ROOT_DIR}/scripts/package-release.sh" >/dev/null
 (cd "${ROOT_DIR}/dist" && sha256sum -c "${ARCHIVE_NAME}.sha256" >/dev/null)
 TAR_ENTRIES="$(tar -tzf "${ROOT_DIR}/dist/${ARCHIVE_NAME}")"
 grep -qx 'opencadstudio/public/wasm/LICENSE' <<< "${TAR_ENTRIES}" || fail "Release tarball missing public/wasm/LICENSE"
-pass "Release tarball dist/${ARCHIVE_NAME} packaged and verified (including GPL-3.0 LICENSE)"
+grep -qx 'opencadstudio/CHANGELOG.md' <<< "${TAR_ENTRIES}" || fail "Release tarball missing CHANGELOG.md"
+pass "Release tarball dist/${ARCHIVE_NAME} packaged and verified (including GPL-3.0 LICENSE and CHANGELOG.md)"
 
 echo "=== 9. Checking Admin Settings UI, SHA-256 font pack downloader, and IAppData font serving ==="
 MOCK_FONT_DIR="/tmp/ocs-mock-fonts-$$"

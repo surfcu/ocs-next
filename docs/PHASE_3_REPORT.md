@@ -178,3 +178,14 @@ Verified in [editor-host.js](file:///home/surfcu/ocs-next/src/editor-host.js) an
 - **Dual-Version Live Nextcloud Verification (`./scripts/verify-phase2.sh`):**
   - **Nextcloud 31 (`nextcloud:31-apache`):** Exited `0` (`ALL PHASE 1 CLI CHECKS PASSED`, `ALL FRONTEND HOST LIVE INTEGRATION TESTS PASSED` Tests `A`–`J`, `ALL DIMENSION BLOCK & FIXTURE CHECKS PASSED`, `ALL PHASE 2 CLI CHECKS PASSED`).
   - **Nextcloud 35 (`nextcloud:35-apache`):** Exited `0` (`ALL PHASE 1 CLI CHECKS PASSED`, `ALL FRONTEND HOST LIVE INTEGRATION TESTS PASSED` Tests `A`–`J`, `ALL DIMENSION BLOCK & FIXTURE CHECKS PASSED`, `ALL PHASE 2 CLI CHECKS PASSED`).
+
+---
+
+## 12. Nextcloud App Store `0.2.0-beta.1` Preparation & Signing Pipeline (2026-12-06)
+
+- **Strict `info.xsd` Compliance & Metadata (`0.2.0-beta.1`):**
+  - Updated [info.xml](file:///home/surfcu/ocs-next/appinfo/info.xml) to `0.2.0-beta.1` with exact `info.xsd` `<xs:sequence>` ordering (`dependencies` → `background-jobs` → `repair-steps` with `<post-migration>` before `<install>` → `settings`), required `<bugs>`, `<author mail="..." homepage="...">surfcu</author>`, `<documentation>`, `<website>`, `<repository type="git">`, and Markdown `<description>`; verified `0` errors via PHP `DOMDocument::schemaValidate()` against live `https://apps.nextcloud.com/schema/apps/info.xsd`.
+  - Added [CHANGELOG.md](file:///home/surfcu/ocs-next/CHANGELOG.md) (with `## [Unreleased]` for Nextcloud App Store pre-release parsing + `## 0.2.0-beta.1 – 2026-12-06`), [.github/ISSUE_TEMPLATE/bug_report.yml](file:///home/surfcu/ocs-next/.github/ISSUE_TEMPLATE/bug_report.yml), and [APP_STORE_PUBLISH_RUNBOOK.md](file:///home/surfcu/ocs-next/docs/APP_STORE_PUBLISH_RUNBOOK.md).
+- **Cryptographic App Store Signing (`scripts/package-release.sh --sign` / `make dist-signed`):**
+  - Added Nextcloud-native `appinfo/signature.json` generation (`phpseclib3` RSA-PSS `sha1`/`sha512`, `saltLength=0`, matching `OC\IntegrityCheck\Checker::writeAppSignature()`, or host `OCS_OCC_PATH integrity:sign-app`), full archive SHA-512 hash verification, and detached base64 SHA-512 `.tar.gz.sig` creation + `openssl dgst -sha512 -verify` verification.
+  - Verified unsigned deterministic `dist/opencadstudio-0.2.0-beta.1.tar.gz` (`59,184,069` B / `56.44 MiB`, SHA-256 `77af811aa74072c2c643349b1300eaa5ba0d34d179a377d1caa0791b48c8a6a5`, byte-identical across consecutive builds) and end-to-end `--sign` smoke test (`51` files signed & verified via Nextcloud 35 `phpseclib3` + `openssl dgst -sha512 -verify` using an ephemeral `/tmp` test certificate).

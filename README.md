@@ -85,12 +85,15 @@ Then open `http://localhost:8080/host.html`, pick a local `.dxf` or `.dwg`, push
    npm install
    npm run build
    ```
-3. Package the slim release archive (excluding `vendor/`, `node_modules/`, `scripts/`, `spike/`, and `tests/`, and bundling `latin.ttf` + `greek.ttf`) and extract it into Nextcloud's `custom_apps/` directory:
+3. Package the slim release archive (excluding `vendor/`, `node_modules/`, `scripts/`, `spike/`, and `tests/`, and bundling `latin.ttf` + `greek.ttf` + `CHANGELOG.md`) and extract it into Nextcloud's `custom_apps/` directory:
    ```bash
    make dist
-   tar -xzf dist/opencadstudio-0.2.0.tar.gz -C /path/to/nextcloud/custom_apps/
+   # Or sign for Nextcloud App Store publishing (requires ~/.nextcloud/certificates/opencadstudio.{key,crt}):
+   # make dist-signed
+   tar -xzf dist/opencadstudio-0.2.0-beta.1.tar.gz -C /path/to/nextcloud/custom_apps/
    php occ app:enable opencadstudio
    ```
+   See [docs/APP_STORE_PUBLISH_RUNBOOK.md](file:///home/surfcu/ocs-next/docs/APP_STORE_PUBLISH_RUNBOOK.md) for the full Nextcloud App Store certificate, signing, and release submission workflow.
    To support drawings or UI locales with CJK, Cyrillic, Arabic, Hebrew, Devanagari, Thai, Lao, Armenian, or Georgian scripts, open **Administration → Open CAD Studio** in Nextcloud and download optional SHA-256-verified font packs into Nextcloud `appdata` on demand.
    *(Mounting or symlinking the raw git working tree directly into `custom_apps/opencadstudio` is intended **only** for local development containers via `./scripts/dev-nextcloud.sh`, never production servers.)*
 4. If `.dwg`/`.dxf` MIME types are unmapped in Nextcloud (missing from `mimetypemapping.dist.json`), merge [`config/mimetypemapping.sample.json`](config/mimetypemapping.sample.json) into Nextcloud's `config/mimetypemapping.json` and refresh MIME mappings:
