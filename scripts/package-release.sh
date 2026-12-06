@@ -139,6 +139,7 @@ rm -f \
   "$STAGE_APP/public/wasm/app.webmanifest" \
   "$STAGE_APP/public/wasm/fonts/generate.sh" \
   "$STAGE_APP/public/wasm"/logo-*.svg \
+  "$STAGE_APP/public/wasm"/app-icon-*.png \
   "$STAGE_APP/public/wasm"/worker_pkg/*.d.ts
 
 mkdir -p "$STAGE_APP/js"
@@ -245,6 +246,7 @@ expected_ttfs = {f"{app_id}/public/wasm/fonts/{stem}.ttf" for stem in stems}
 js_bundle_re = re.compile(rf"^{re.escape(app_id)}/public/wasm/OpenCADStudio-[0-9a-f]+\.js$")
 wasm_bundle_re = re.compile(rf"^{re.escape(app_id)}/public/wasm/OpenCADStudio-[0-9a-f]+_bg\.wasm$")
 logo_hashed_re = re.compile(rf"^{re.escape(app_id)}/public/wasm/logo-[0-9a-f]+\.svg$")
+app_icon_hashed_re = re.compile(rf"^{re.escape(app_id)}/public/wasm/app-icon-[0-9a-f]+\.png$")
 snippet_js_re = re.compile(rf"^{re.escape(app_id)}/public/wasm/snippets/[A-Za-z0-9_-]+/web/[A-Za-z0-9_.-]+\.js$")
 
 with tarfile.open(archive_path, "r:gz") as tf:
@@ -303,6 +305,7 @@ for name in names:
         or name.endswith((".map", ".gitkeep", ".d.ts", ".orig", ".rej", ".swp", ".swo", "~"))
         or name.rsplit("/", 1)[-1] == ".DS_Store"
         or logo_hashed_re.fullmatch(name)
+        or app_icon_hashed_re.fullmatch(name)
     ):
         raise SystemExit(f"Forbidden artifact leaked into archive: {name}")
 

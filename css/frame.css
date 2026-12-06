@@ -7,8 +7,10 @@ body {
     background: #1e1e1e;
 }
 
+/* The app reads pan and pinch itself; the browser must not scroll or zoom the page. */
 canvas {
     display: block;
+    touch-action: none;
 }
 
 #loading {

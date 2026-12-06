@@ -10,12 +10,12 @@ PATCH_DIR="${ROOT_DIR}/patches"
 SPIKE_DIST="${ROOT_DIR}/spike/dist"
 APP_WASM_DIR="${ROOT_DIR}/public/wasm"
 
-OCS_REPO="${OCS_REPO:-https://github.com/surfcu/OpenCADStudio.git}"
+OCS_REPO="${OCS_REPO:-https://github.com/HakanSeven12/OpenCADStudio.git}"
 # Pin this to a concrete release tag or commit SHA!
-DEFAULT_OCS_REF="6373177bb22c460ad73211db601412006b17edfc"
+DEFAULT_OCS_REF="23e2b277239d95367edbf16eaf82b44ccddfa375"
 OCS_REF="${OCS_REF:-${DEFAULT_OCS_REF}}"
 EXPLICIT_EXPECTED_COMMIT="${OCS_EXPECTED_COMMIT:-}"
-OCS_EXPECTED_COMMIT="${OCS_EXPECTED_COMMIT:-6373177bb22c460ad73211db601412006b17edfc}"
+OCS_EXPECTED_COMMIT="${OCS_EXPECTED_COMMIT:-23e2b277239d95367edbf16eaf82b44ccddfa375}"
 OCS_FORCE_FETCH="${OCS_FORCE_FETCH:-0}"
 OCS_FORCE_BUILD="${OCS_FORCE_BUILD:-0}"
 OCS_OPT_LEVEL="${OCS_OPT_LEVEL:-${OCS_ROOT_OPT_LEVEL:-s}}"
@@ -383,6 +383,7 @@ PY
         "${APP_WASM_DIR}/app.webmanifest" \
         "${APP_WASM_DIR}/fonts/generate.sh" \
         "${APP_WASM_DIR}"/logo-*.svg \
+        "${APP_WASM_DIR}"/app-icon-*.png \
         "${APP_WASM_DIR}"/worker_pkg/*.d.ts
     cp -p "${VENDOR_DIR}/LICENSE" "${APP_WASM_DIR}/LICENSE"
 

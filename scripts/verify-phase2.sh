@@ -115,7 +115,9 @@ for pruned in index.html app-boot.js analytics.js ocs-control.js sw.js app.webma
     code="$(curl -sS -o /dev/null -w '%{http_code}' "${BASE_URL}/custom_apps/opencadstudio/public/wasm/${pruned}")"
     [[ "${code}" == "404" ]] || fail "Pruned artifact ${pruned} returned ${code}, expected 404"
 done
-pass "Pruned standalone Trunk artifacts, .trunk-lock, asset-manifest.json, and font-catalog.json return 404"
+LEAKED_ICONS="$(find "${ROOT_DIR}/public/wasm" -maxdepth 1 \( -name 'logo-*.svg' -o -name 'app-icon-*.png' \))"
+[[ -z "${LEAKED_ICONS}" ]] || fail "Found unpruned Trunk icon artifacts in public/wasm: ${LEAKED_ICONS}"
+pass "Pruned standalone Trunk artifacts, hashed icons, .trunk-lock, asset-manifest.json, and font-catalog.json return 404"
 
 BAD_PERMS="$(find "${ROOT_DIR}/public/wasm" -perm /022)"
 [[ -z "${BAD_PERMS}" ]] || fail "Found group/world-writable paths in public/wasm: ${BAD_PERMS}"

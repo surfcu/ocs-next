@@ -62,7 +62,7 @@ Every message is a plain object carrying `source: 'opencadstudio-host'` (parent 
 | `host_save_failed` | `host_bridge` / `file.rs` | Host acknowledged `ocs:saved` with `ok: false` |
 
 ### Deferred `v1.1` Extension (Evaluated): Sibling Asset Resolution (`ocs:fetch-relative`)
-- **Evaluation Finding:** `surfcu/OpenCADStudio` (`6373177bb`, fork of `HakanSeven12/OpenCADStudio` `v2026.46+`) already ships `wasm32` in-session byte registries (`crates/ocs_io/src/io/xref.rs` `register_source` capped at `SOURCE_CAP = 6`, `crates/ocs_model/src/catalog/plot_style.rs` `register_session_table` + 8 built-in `.ctb` tables, `crates/ocs_model/src/text/font_repo.rs` + bundled stroke/Noto fonts) populated via browser drag-and-drop / file picker.
+- **Evaluation Finding:** `HakanSeven12/OpenCADStudio` (`23e2b2772`, `v2026.46+`) already ships `wasm32` in-session byte registries (`crates/ocs_io/src/io/xref.rs` `register_source` capped at `SOURCE_CAP = 6`, `crates/ocs_model/src/catalog/plot_style.rs` `register_session_table` + 8 built-in `.ctb` tables, `crates/ocs_model/src/text/font_repo.rs` + bundled stroke/Noto fonts) populated via browser drag-and-drop / file picker.
 - **Proposed Protocol (if real-drawing dogfooding demonstrates manual drag-and-drop friction):**
   - **Iframe → Host:** `{ type: 'ocs:fetch-relative', requestId: string, name: string, kind: 'xref' | 'shx' | 'ctb' | 'image' }`
   - **Host → Iframe:** `{ type: 'ocs:relative-resource', requestId: string, ok: boolean, name?: string, buffer?: ArrayBuffer, error?: string }` *(with `buffer` transferred in `postMessage` transfer list on success)*
@@ -70,7 +70,7 @@ Every message is a plain object carrying `source: 'opencadstudio-host'` (parent 
   - Accept bare sibling filenames **only** (`name` must match the open drawing's folder; reject `/`, `\`, `..`, NUL bytes, and control characters to prevent path traversal).
   - Enforce a cumulative session byte ceiling aligned with `large_file_warn_bytes` and `ocs_web_worker` WASM heap limits so multi-XREF loads cannot OOM low-RAM browser tabs.
   - Disable `ocs:fetch-relative` entirely on single-file public share links (fail closed with `{ ok: false }`).
-- **Decision:** Deferred out of `v1` (`?embed=1` remains zero-patch on `surfcu/OpenCADStudio@6373177bb`); any future `ocs:fetch-relative` work should land in the engine repository first rather than re-forking `patches/`.
+- **Decision:** Deferred out of `v1` (`?embed=1` remains zero-patch on `HakanSeven12/OpenCADStudio@23e2b2772`); any future `ocs:fetch-relative` work should land in the engine repository first rather than re-forking `patches/`.
 
 ---
 

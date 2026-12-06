@@ -3,9 +3,9 @@
 - **Nextcloud App Integration (`ocs-next`):** [github.com/surfcu/ocs-next](https://github.com/surfcu/ocs-next) (`AGPL-3.0-or-later`, see [LICENSE](LICENSE))
 
 ## 1. Open CAD Studio WebAssembly Engine (`public/wasm/`)
-- **Source Repository (`OCS_REPO`):** [surfcu/OpenCADStudio](https://github.com/surfcu/OpenCADStudio) (fork of [HakanSeven12/OpenCADStudio](https://github.com/HakanSeven12/OpenCADStudio))
+- **Source Repository (`OCS_REPO`):** [HakanSeven12/OpenCADStudio](https://github.com/HakanSeven12/OpenCADStudio)
 - **License:** GNU General Public License v3.0 or later (`GPL-3.0-or-later`, compatible with `AGPL-3.0-or-later` under GPLv3 §13 / AGPLv3 §13; verbatim GPLv3 license text bundled at [public/wasm/LICENSE](public/wasm/LICENSE))
-- **Pinned Commit (`OCS_REF`):** `6373177bb22c460ad73211db601412006b17edfc` (`surfcu/OpenCADStudio` `main`, recorded in `public/wasm/asset-manifest.json`)
+- **Pinned Commit (`OCS_REF`):** `23e2b277239d95367edbf16eaf82b44ccddfa375` (`HakanSeven12/OpenCADStudio` `main`, recorded in `public/wasm/asset-manifest.json`)
 - **Applied Integration Patch:** None (`0` local patches — both the `?embed=1` host bridge from [HakanSeven12/OpenCADStudio#3025](https://github.com/HakanSeven12/OpenCADStudio/pull/3025) and the `proj4wkt` `wasm32` link fix [`23617c62a6`](https://github.com/HakanSeven12/OpenCADStudio/commit/23617c62a62c1aea17c6755e28738f0cd6e9c95c) are merged)
 
 ### Upstream Apache-2.0 Attribution (`solidcore` / `step-export`)
@@ -26,7 +26,7 @@ The bundled `OpenCADStudio` WebAssembly engine incorporates `solidcore` and `ste
 > `SPDX-License-Identifier: Apache-2.0`
 
 ### Obtaining Complete Corresponding Source & Rebuilding
-The prebuilt WebAssembly and worker assets under `public/wasm/` are compiled directly from the `surfcu/OpenCADStudio` Rust workspace (fork of `HakanSeven12/OpenCADStudio`) at the exact commit recorded in `public/wasm/asset-manifest.json`, with only `patches/` applied via `./spike/build-ocs-wasm.sh --install-app` in the [`ocs-next`](https://github.com/surfcu/ocs-next) source repository:
+The prebuilt WebAssembly and worker assets under `public/wasm/` are compiled directly from the `HakanSeven12/OpenCADStudio` Rust workspace at the exact commit recorded in `public/wasm/asset-manifest.json`, with only `patches/` applied via `./spike/build-ocs-wasm.sh --install-app` in the [`ocs-next`](https://github.com/surfcu/ocs-next) source repository:
 
 ```bash
 git clone https://github.com/surfcu/ocs-next.git
@@ -34,7 +34,7 @@ cd ocs-next
 ./spike/build-ocs-wasm.sh --force-build --install-app
 ```
 
-When redistributing binary archives (`opencadstudio-<version>.tar.gz`), ensure recipients have access to both the `ocs-next` source repository (`https://github.com/surfcu/ocs-next`, containing `spike/build-ocs-wasm.sh` and `patches/`) and the corresponding `surfcu/OpenCADStudio` source commit (`https://github.com/surfcu/OpenCADStudio/commit/6373177bb22c460ad73211db601412006b17edfc`) in accordance with GPLv3 §6 and AGPLv3 §13. Written source requests may also be filed at `https://github.com/surfcu/ocs-next/issues`.
+When redistributing binary archives (`opencadstudio-<version>.tar.gz`), ensure recipients have access to both the `ocs-next` source repository (`https://github.com/surfcu/ocs-next`, containing `spike/build-ocs-wasm.sh` and `patches/`) and the corresponding `HakanSeven12/OpenCADStudio` source commit (`https://github.com/HakanSeven12/OpenCADStudio/commit/23e2b277239d95367edbf16eaf82b44ccddfa375`) in accordance with GPLv3 §6 and AGPLv3 §13. Written source requests may also be filed at `https://github.com/surfcu/ocs-next/issues`.
 
 ---
 

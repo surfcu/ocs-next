@@ -160,3 +160,21 @@ Verified in [editor-host.js](file:///home/surfcu/ocs-next/src/editor-host.js) an
 - **Dual-Version Live Nextcloud Verification (`./scripts/verify-phase2.sh`):**
   - **Nextcloud 31 (`nextcloud:31-apache`):** Exited `0` (`ALL PHASE 1 CLI CHECKS PASSED`, `ALL FRONTEND HOST LIVE INTEGRATION TESTS PASSED`, `ALL DIMENSION BLOCK & FIXTURE CHECKS PASSED`, `ALL PHASE 2 CLI CHECKS PASSED`).
   - **Nextcloud 35 (`nextcloud:35-apache`):** Exited `0` (`ALL PHASE 1 CLI CHECKS PASSED`, `ALL FRONTEND HOST LIVE INTEGRATION TESTS PASSED`, `ALL DIMENSION BLOCK & FIXTURE CHECKS PASSED`, `ALL PHASE 2 CLI CHECKS PASSED`).
+
+---
+
+## 11. Upstream Rebase to `HakanSeven12/OpenCADStudio` `main` `23e2b2772` (Zero Patches, Protocol `v7`) (2026-12-06)
+
+- **Engine Source & Pin (`surfcu/OpenCADStudio@6373177bb` -> `HakanSeven12/OpenCADStudio@23e2b277239d95367edbf16eaf82b44ccddfa375`):**
+  - Switched `OCS_REPO` in [build-ocs-wasm.sh](file:///home/surfcu/ocs-next/spike/build-ocs-wasm.sh) back to upstream `https://github.com/HakanSeven12/OpenCADStudio.git` (899 commits ahead of `6373177bb`, incorporating merged PR `#3902` `4d207e236`, DWG decompression budgets in `ocs_save` / `ocs_web_worker`, `opencaddocument 2b9c8db1` / `acadrust a5276862` / `solidcore f6079814` / `ifccad d9bc5b2d`, MultiPlot batch PDF publishing `#2326`, Lao Noto font support, and narrow/phone layout improvements) with `font-catalog.json` `defaultBaseUrl` pinned to `https://raw.githubusercontent.com/HakanSeven12/OpenCADStudio/23e2b277239d95367edbf16eaf82b44ccddfa375/web/fonts/`.
+  - Built clean upstream (`OpenCADStudio-cc68e0a1030dc72b.js` `196,302` B, `OpenCADStudio-7b757d994af7db69_bg.wasm` `161,150,091` B / `153.68 MiB`, `ocs_web_worker_bg.wasm` `26,920,542` B / `25.67 MiB`, `workerVersion: a88e2b38b510`, `optLevel: "s"`, `lto: "thin"`, `keepFonts: "latin,greek"`, zero local patches).
+  - Updated [build-ocs-wasm.sh](file:///home/surfcu/ocs-next/spike/build-ocs-wasm.sh), [package-release.sh](file:///home/surfcu/ocs-next/scripts/package-release.sh), and [verify-phase2.sh](file:///home/surfcu/ocs-next/scripts/verify-phase2.sh) to prune and block upstream's new Trunk icon artifact `app-icon-*.png` alongside `logo-*.svg`, and mirrored upstream `web-app.html`'s `canvas { touch-action: none; }` into [frame.css](file:///home/surfcu/ocs-next/css/frame.css).
+- **Offline Worker, Profiler & `.dwg` Audit Gates (`23e2b2772`):**
+  - `node scripts/verify-dim-blocks.mjs`: `5/5` fixtures passed (`v7 Ok`, `blank.dxf` 16-byte prefix `07000000000008000000000100000000`).
+  - `node scripts/profile-large-dxf.mjs`: `synthetic:20MiB` `1,218.4 ms` (`6.56 -> 223.94 MiB (+217.38 MiB)`), `synthetic:50MiB` `3,108.5 ms` (`6.56 -> 515.56 MiB (+509.00 MiB)`).
+  - `./scripts/verify-dwg-audit.sh`: **`22/22` passed** strict `v7` `ocs_web_worker` re-parse, `ODAFileConverter v27.10.0.0` (both raw `Audit=0` and `Audit=1`, `0` `.err` files), and `ezdxf 1.4.5` (`0` audit errors, `0` recover fixes) across `R14`–`2018` clean and `+1 LINE` edited outputs.
+- **Deterministic Slim Release Archive (`./scripts/package-release.sh`):**
+  - Packaged `dist/opencadstudio-0.2.0.tar.gz` (`59,183,042` B / `56.44 MiB`, deterministic SHA-256 `74280fa1020ec128f6a2e25c5644b5e3959a686339d28f4159064c459302f724`, verified byte-identical across consecutive builds).
+- **Dual-Version Live Nextcloud Verification (`./scripts/verify-phase2.sh`):**
+  - **Nextcloud 31 (`nextcloud:31-apache`):** Exited `0` (`ALL PHASE 1 CLI CHECKS PASSED`, `ALL FRONTEND HOST LIVE INTEGRATION TESTS PASSED` Tests `A`–`J`, `ALL DIMENSION BLOCK & FIXTURE CHECKS PASSED`, `ALL PHASE 2 CLI CHECKS PASSED`).
+  - **Nextcloud 35 (`nextcloud:35-apache`):** Exited `0` (`ALL PHASE 1 CLI CHECKS PASSED`, `ALL FRONTEND HOST LIVE INTEGRATION TESTS PASSED` Tests `A`–`J`, `ALL DIMENSION BLOCK & FIXTURE CHECKS PASSED`, `ALL PHASE 2 CLI CHECKS PASSED`).

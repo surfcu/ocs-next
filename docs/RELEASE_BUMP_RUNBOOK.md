@@ -1,6 +1,6 @@
 # Upstream `OCS_REF` Release-Bump Runbook (`ocs-next`)
 
-Repeatable checklist for upgrading the bundled Open CAD Studio WASM engine (`OCS_REPO` / `OCS_REF` in [build-ocs-wasm.sh](file:///home/surfcu/ocs-next/spike/build-ocs-wasm.sh), currently tracking `surfcu/OpenCADStudio`) inside `ocs-next`.
+Repeatable checklist for upgrading the bundled Open CAD Studio WASM engine (`OCS_REPO` / `OCS_REF` in [build-ocs-wasm.sh](file:///home/surfcu/ocs-next/spike/build-ocs-wasm.sh), currently tracking `HakanSeven12/OpenCADStudio`) inside `ocs-next`.
 
 ---
 
@@ -18,7 +18,7 @@ Repeatable checklist for upgrading the bundled Open CAD Studio WASM engine (`OCS
 ## 2. Check & Rebase `patches/*.patch`
 
 > **Invariant:** Never edit `vendor/OpenCADStudio/` without either retiring merged upstream fixes or exporting cleanly to `patches/*.patch`.
-> **Current Status (`surfcu/OpenCADStudio` `main` `6373177bb`):** **Zero (`0`) active patches.** `0001-web-embed-bridge.patch` was merged upstream in `HakanSeven12/OpenCADStudio#3025` (`v2026.46`) and retired; `0001-upstream-proj4wkt-native-only.patch` (`23617c62a6`) shipped upstream in `v2026.47+` and was retired. Standalone `app-boot.js` and `analytics.js` copied by Trunk are pruned from `public/wasm/` and blocked in `scripts/package-release.sh`.
+> **Current Status (`HakanSeven12/OpenCADStudio` `main` `23e2b2772`):** **Zero (`0`) active patches.** `0001-web-embed-bridge.patch` was merged upstream in `HakanSeven12/OpenCADStudio#3025` (`v2026.46`) and retired; `0001-upstream-proj4wkt-native-only.patch` (`23617c62a6`) shipped upstream in `v2026.47+` and was retired; PR `#3902` (`fix/web-self-hosted-analytics-csp`) was merged upstream (`4d207e236`). Standalone `app-boot.js`, `analytics.js`, and hashed `logo-*.svg` / `app-icon-*.png` icons copied by Trunk are pruned from `public/wasm/` and blocked in `scripts/package-release.sh`.
 
 1. Inspect the new upstream release notes and fetch tags into the local clone:
    ```bash
